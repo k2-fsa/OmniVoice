@@ -1,4 +1,4 @@
-# OmniVoice 🌍
+<h1>OmniVoice 🌍 <img src="https://cdn.cnbj1.fds.api.mi-img.com/mi.com-assets/shop/img/logo-mi2.png" alt="Xiaomi" height="45" align="right"></h1>
 
 <p align="center">
   <img width="200" height="200" alt="OmniVoice" src="https://zhu-han.github.io/omnivoice/pics/omnivoice.jpg" />
@@ -419,5 +419,7 @@ Explore them in [Community Projects](docs/community-projects.md).
 ---
 
 ## Disclaimer
+
+This project is a research output and **is not an official Xiaomi product**. It comes with no after-sales service or technical support, and the developers are not responsible for the user experience or any outcome of using it.
 
 Users are strictly prohibited from using this model for unauthorized voice cloning, voice impersonation, fraud, scams, or any other illegal or unethical activities. All users shall ensure full compliance with applicable local laws, regulations, and ethical standards. The developers assume no liability for any misuse of this model and advocate for responsible AI development and use, encouraging the community to uphold safety and ethical principles in AI research and applications.
