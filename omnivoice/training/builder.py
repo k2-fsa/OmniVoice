@@ -53,6 +53,12 @@ from omnivoice.training.config import TrainingConfig
 logger = logging.getLogger(__name__)
 
 
+def _sample_length(sample):
+    # Module-level (not a lambda) so the dataset can be pickled into DataLoader
+    # worker processes under the "spawn" start method (Windows, macOS).
+    return sample["length"]
+
+
 def build_model_and_tokenizer(
     config: TrainingConfig,
 ) -> Tuple[OmniVoice, AutoTokenizer]:
@@ -204,7 +210,7 @@ def build_dataloaders(
             max_length=config.max_sample_tokens,
             max_sample=config.max_batch_size,
             processor=processor,
-            length_fn=lambda s: s["length"],
+            length_fn=_sample_length,
         )
         collate_fn = PaddingDataCollator(processor, config.batch_tokens)
 
@@ -229,7 +235,8 @@ def build_dataloaders(
         collate_fn=collate_fn,
         worker_init_fn=init_fn,
         pin_memory=True,
-        prefetch_factor=4,
+        # DataLoader only accepts prefetch_factor when num_workers > 0.
+        prefetch_factor=4 if config.num_workers > 0 else None,
     )
 
     eval_loader = None
@@ -247,7 +254,7 @@ def build_dataloaders(
                 max_length=config.max_sample_tokens,
                 max_sample=config.max_batch_size,
                 processor=processor,
-                length_fn=lambda s: s["length"],
+                length_fn=_sample_length,
             )
         eval_loader = DataLoader(
             dev_dataset,
