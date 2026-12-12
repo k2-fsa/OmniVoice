@@ -61,3 +61,6 @@ If you have a project you'd like to add, please open a PR.
 
 - **[LocalText2Voice](https://github.com/estebanstifli/LocalText2Voice)** —
   User-friendly Windows desktop pipeline for long-form audiobook and podcast production with OmniVoice support, voice-library management, chapter-aware generation, Whisper-based segment review and retries, multi-voice markup, music/SFX mixing, and MCP automation.
+
+- **[masis-dub](https://github.com/masis-ai/masis-dub)** —
+  Dubs whole videos into other languages in the original speakers' voices: separates dialogue from music, transcribes with faster-whisper, translates, and re-voices each line with OmniVoice cloning, timed to the original.
