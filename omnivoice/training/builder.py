@@ -61,7 +61,11 @@ def build_model_and_tokenizer(
 
     if config.frozen_dtype not in ("fp32", "bf16"):
         raise ValueError("frozen_dtype must be fp32 or bf16")
-    dtype = torch.bfloat16 if config.use_lora and config.frozen_dtype == "bf16" else torch.float32
+    dtype = (
+        torch.bfloat16
+        if config.use_lora and config.frozen_dtype == "bf16"
+        else torch.float32
+    )
 
     # 1. Tokenizer
     tokenizer_path = (
