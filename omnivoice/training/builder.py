@@ -59,6 +59,10 @@ def build_model_and_tokenizer(
     """Load Tokenizer and Model, handle resizing and special tokens."""
     logger.info("Initializing Model & Tokenizer...")
 
+    if config.frozen_dtype not in ("fp32", "bf16"):
+        raise ValueError("frozen_dtype must be fp32 or bf16")
+    dtype = torch.bfloat16 if config.use_lora and config.frozen_dtype == "bf16" else torch.float32
+
     # 1. Tokenizer
     tokenizer_path = (
         config.init_from_checkpoint
@@ -89,7 +93,7 @@ def build_model_and_tokenizer(
         model = OmniVoice.from_pretrained(
             config.init_from_checkpoint,
             attn_implementation=config.attn_implementation,
-            dtype=torch.float32,
+            dtype=dtype,
             train=True,
         )
     else:
@@ -110,7 +114,7 @@ def build_model_and_tokenizer(
         llm = AutoModel.from_pretrained(
             resolved_llm,
             attn_implementation=config.attn_implementation,
-            dtype=torch.float32,
+            dtype=dtype,
         )
 
         hf_logging.set_verbosity(original_level)
@@ -126,9 +130,20 @@ def build_model_and_tokenizer(
     model.config.bos_token_id = tokenizer.bos_token_id
     model.config.eos_token_id = tokenizer.eos_token_id
 
+    if config.gradient_checkpointing:
+        model.llm.config.use_cache = False
+        model.llm.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+
     # 5. Wrap with LoRA adapters (optional)
     if config.use_lora:
         model = _apply_lora(model, config)
+        if dtype == torch.bfloat16:
+            # Keep adapters and modules_to_save in full precision for AdamW.
+            for parameter in model.parameters():
+                if parameter.requires_grad and parameter.is_floating_point():
+                    parameter.data = parameter.data.float()
 
     return model, tokenizer
 

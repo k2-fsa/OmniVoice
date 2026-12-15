@@ -57,6 +57,8 @@ class TrainingConfig:
 
     # LoRA (PEFT) Settings
     use_lora: bool = False
+    gradient_checkpointing: bool = False
+    frozen_dtype: str = "fp32"
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05

@@ -103,6 +103,25 @@ def test_build_model_with_lora_freezes_base_and_keeps_io_heads_trainable(tmp_pat
     assert any(n.endswith("self_attn.q_proj.base_layer.weight") for n in frozen)
 
 
+def test_lora_checkpointing_and_frozen_dtype(tmp_path):
+    from omnivoice.training.builder import build_model_and_tokenizer
+
+    config = _lora_config(
+        str(tmp_path), frozen_dtype="bf16", gradient_checkpointing=True
+    )
+    model, _ = build_model_and_tokenizer(config)
+
+    assert model.llm.is_gradient_checkpointing
+    assert model.llm.config.use_cache is False
+    assert all(p.dtype == torch.float32 for p in model.parameters() if p.requires_grad)
+    assert any(
+        name.endswith("self_attn.q_proj.base_layer.weight")
+        and not param.requires_grad
+        and param.dtype == torch.bfloat16
+        for name, param in model.named_parameters()
+    )
+
+
 def test_build_model_without_lora_is_plain_omnivoice(tmp_path):
     from omnivoice.models.omnivoice import OmniVoice
     from omnivoice.training.builder import build_model_and_tokenizer
