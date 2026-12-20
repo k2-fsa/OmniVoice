@@ -187,6 +187,9 @@ class OmniVoiceGenerationConfig:
     audio_chunk_threshold: float = 30.0
     pad_duration: float = 0.1
     fade_duration: float = 0.1
+    # Optional for reference-heavy inference. Keep training and the standard
+    # single-pass guidance path independent of the studio's batching policy.
+    compact_guidance: bool = False
 
     @classmethod
     def from_dict(cls, kwargs_dict):
@@ -1337,6 +1340,12 @@ class OmniVoice(PreTrainedModel):
             batch_input_ids[i, :, :c_len] = inp["input_ids"]
             batch_audio_mask[i, :c_len] = inp["audio_mask"]
             batch_attention_mask[i, :, :c_len, :c_len] = True
+            # Fully masked query rows can yield NaNs on MPS and contaminate
+            # real tokens in subsequent layers. Let each padded query attend
+            # only to itself, as for the unconditional rows below.
+            if self.device.type == "mps" and max_c_len > c_len:
+                pad_diag = torch.arange(c_len, max_c_len, device=self.device)
+                batch_attention_mask[i, :, pad_diag, pad_diag] = True
 
             # Uncond (B ~ 2B-1)
             batch_input_ids[B + i, :, :u_len] = inp["input_ids"][..., -u_len:]
@@ -1381,12 +1390,38 @@ class OmniVoice(PreTrainedModel):
             self.config.num_audio_codebook, device=self.device
         ).view(1, -1, 1)
 
+        # Unconditional rows only contain target audio. Beyond that, the
+        # attention mask isolates each padding position from the real tokens.
+        # A separate, shorter forward pass saves work on long voice prompts.
+        width = max(task.target_lens)
+        compact = gen_config.compact_guidance and max_c_len > 1.5 * width
+        if compact:
+            # Masks are constant, but input IDs change after each step.
+            short_audio = batch_audio_mask[B:, :width].contiguous()
+            short_mask = batch_attention_mask[B:, :, :width, :width].contiguous()
+
         for step in range(gen_config.num_step):
-            batch_logits = self(
-                input_ids=batch_input_ids,
-                audio_mask=batch_audio_mask,
-                attention_mask=batch_attention_mask,
-            ).logits.to(torch.float32)
+            if compact:
+                conditional = self(
+                    input_ids=batch_input_ids[:B],
+                    audio_mask=batch_audio_mask[:B],
+                    attention_mask=batch_attention_mask[:B],
+                ).logits
+                unconditional = self(
+                    input_ids=batch_input_ids[B:, :, :width].contiguous(),
+                    audio_mask=short_audio,
+                    attention_mask=short_mask,
+                ).logits
+            else:
+                conditional, unconditional = (
+                    self(
+                        input_ids=batch_input_ids,
+                        audio_mask=batch_audio_mask,
+                        attention_mask=batch_attention_mask,
+                    )
+                    .logits.float()
+                    .chunk(2)
+                )
 
             for i in range(B):
                 k = schedules[i][step]
@@ -1397,8 +1432,8 @@ class OmniVoice(PreTrainedModel):
 
                 # Extract real target Logits
                 # [1, C, T, V]
-                c_logits = batch_logits[i : i + 1, :, c_len - t_len : c_len, :]
-                u_logits = batch_logits[B + i : B + i + 1, :, :t_len, :]
+                c_logits = conditional[i : i + 1, :, c_len - t_len : c_len, :].float()
+                u_logits = unconditional[i : i + 1, :, :t_len, :].float()
 
                 pred_tokens, scores = self._predict_tokens_with_scoring(
                     c_logits, u_logits, gen_config

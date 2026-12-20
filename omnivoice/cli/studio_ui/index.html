@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OmniVoice · 配音工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="studio.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M2 10v4m4-9v14m4-17v20m4-15v10m4-13v16m4-11v6"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="bin" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M11 4H4v16h7m-1-8h11m-5-5 5 5-5 5"/></symbol>
+  </svg>
+  <section id="access" hidden>
+    <div class="cover">
+      <div class="brand"><svg><use href="#wave"/></svg>OmniVoice</div>
+      <canvas aria-hidden="true" id="sound"></canvas>
+    </div>
+    <form id="login" method="post">
+      <h1 id="accessTitle">登录配音工作台</h1>
+      <label id="codeField" hidden>首次设置码
+        <input name="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" disabled>
+        <small>请在服务所在电脑查看 ~/.omnivoice/studio/setup-code.txt，或直接在该电脑打开本机地址完成设置。</small>
+      </label>
+      <label>账号<input autocomplete="username" name="username" required maxlength="64" autocapitalize="none" spellcheck="false" placeholder="请输入账号"></label>
+      <label>密码<input autocomplete="current-password" type="password" name="secret" required maxlength="256" placeholder="请输入密码"></label>
+      <label id="confirmField" hidden>确认密码<input type="password" name="confirm" autocomplete="new-password" maxlength="256" placeholder="请再次输入密码" disabled></label>
+      <p id="loginError" class="error" role="alert"></p>
+      <button class="primary" id="signIn">登录</button>
+    </form>
+  </section>
+  <div id="app" hidden>
+    <header><div class="wrap">
+      <div class="brand"><svg><use href="#wave"/></svg>OmniVoice</div>
+      <nav aria-label="主导航">
+        <button data-page="make">配音工作台</button>
+        <button data-page="voices">语音库</button>
+        <button data-page="history">历史记录</button>
+      </nav>
+      <button class="quiet" id="logout"><svg><use href="#exit"/></svg>退出登录</button>
+    </div></header>
+    <main class="wrap">
+      <section id="make">
+        <div class="heading"><h1>配音工作台</h1><button class="secondary" data-add><svg><use href="#plus"/></svg>添加声音</button></div>
+        <div class="console">
+          <div class="script">
+            <div class="tabs">
+              <button id="words" aria-pressed="true">文字配音</button>
+              <button id="subs" aria-pressed="false">字幕配音</button>
+            </div>
+            <div id="textPane">
+              <textarea id="text" maxlength="5000" aria-label="配音文本" placeholder="输入或粘贴要朗读的文字…"></textarea>
+              <div class="line muted"><button class="quiet" id="clear">清空</button><span id="count">0 / 5000</span></div>
+            </div>
+            <div id="subPane" hidden>
+              <label class="drop" id="drop"><svg><use href="#upload"/></svg>
+                <strong>选择或拖入字幕文件</strong><span>支持 SRT 和 WebVTT，按原时间轴配音</span>
+                <!-- iOS 可能无法识别字幕类型，选取后再校验文件。 -->
+                <input type="file" id="subtitle">
+              </label>
+              <div class="line" id="summary" hidden><strong id="subName"></strong><button id="replace" class="quiet">重新选择</button></div>
+              <div id="timeline"></div>
+            </div>
+          </div>
+          <aside>
+            <h2>声音设置</h2>
+            <label>声音<select id="voice"></select></label>
+            <audio controls id="listen" preload="metadata" hidden></audio>
+            <button class="link" data-add id="firstVoice">添加声音到语音库</button>
+            <div id="temporary" hidden></div>
+            <button class="link" id="keep" hidden>保存此声音到语音库</button>
+            <div id="design" class="grid" hidden></div>
+            <label>语言<select id="language"></select></label>
+            <details>
+              <summary>更多设置</summary>
+              <div id="freeTiming" class="grid">
+                <label>语速<input id="speed" type="number" min=".5" max="1.5" step=".05" value="1"></label>
+                <label>固定时长（秒）<input id="duration" type="number" min=".01" max="600" step=".01" placeholder="自动"></label>
+              </div>
+              <label id="batchField" hidden>每批字幕上限
+                <select id="batchSize">
+                  <option value="0">自动</option>
+                  <option value="1">1 条（逐条生成）</option>
+                  <option value="2">2 条</option>
+                  <option value="4">4 条</option>
+                  <option value="8">8 条</option>
+                  <option value="16">16 条</option>
+                </select>
+              </label>
+              <div class="grid">
+                <label>推理步数<input id="steps" type="number" min="4" max="64" value="32"></label>
+                <label>引导强度<input id="guidance" type="number" min="0" max="4" step=".1" value="2"></label>
+              </div>
+              <label id="instructions">声音指令<input id="instruct" placeholder="例如，耳语" maxlength="300"></label>
+              <label class="check"><input type="checkbox" id="denoise" checked>降噪</label>
+              <label class="check" id="clean"><input type="checkbox" id="postprocess" checked>缩短长停顿</label>
+            </details>
+            <button class="primary" id="generate">
+              <span><svg><use href="#wave"/></svg>生成配音</span>
+              <span class="processing"><i></i><i></i><i></i><i></i><i></i>正在生成…</span>
+            </button>
+          </aside>
+        </div>
+      </section>
+      <section id="voices" hidden>
+        <div class="heading"><h1>语音库</h1><button class="primary" data-add><svg><use href="#plus"/></svg>添加声音</button></div>
+        <div id="voiceList" class="list"></div>
+      </section>
+      <div id="status" role="status" hidden></div>
+      <section id="history">
+        <div class="heading"><h2 id="historyTitle">最近生成</h2><button class="link" id="all">查看全部</button></div>
+        <div id="tracks" class="list"></div>
+      </section>
+      <button id="more" class="secondary" hidden>加载更多</button>
+    </main>
+  </div>
+  <dialog id="modal" aria-labelledby="addTitle">
+    <form id="add">
+      <div class="line"><h2 id="addTitle">添加声音</h2><button type="button" class="quiet" id="close" aria-label="关闭">×</button></div>
+      <label>声音名称<input name="name" required maxlength="60" placeholder="为声音取一个容易识别的名字"></label>
+      <div id="reference"></div>
+      <p id="importError" role="alert" class="error"></p>
+      <button class="primary" id="save">
+        <span>保存到语音库</span>
+        <span class="processing"><i></i><i></i><i></i><i></i><i></i>正在保存…</span>
+      </button>
+    </form>
+  </dialog>
+  <template id="inputAudio">
+    <!-- 保留无类型标记的录音和视频，按实际音轨判断能否使用。 -->
+    <label>选择音频或视频<input type="file"></label>
+    <div class="line"><small>可选 1 至 60 秒，建议用 3 至 10 秒清晰人声</small><button type="button" class="link record">录音</button></div>
+    <p class="media-note" role="status"></p>
+    <button type="button" class="link extract" hidden>上传到工作台提取音频</button>
+    <div class="clip" hidden>
+      <div class="line">
+        <strong class="length"></strong>
+        <button type="button" class="link zoom">放大选区</button>
+        <button type="button" class="quiet reset-clip">重置</button>
+      </div>
+      <!-- 时间输入与波形共用同一选区，键盘操作无需拖动手柄。 -->
+      <div class="waveform">
+        <canvas aria-hidden="true"></canvas>
+        <div class="selection"><i class="left"></i><i class="right"></i></div>
+        <div class="playhead" hidden></div>
+      </div>
+      <div class="line ruler"><small></small><small>拖动两端裁剪</small><small></small></div>
+      <div class="grid bounds">
+        <label>开始（秒）<input type="number" class="start" step="0.01" min="0" inputmode="decimal"></label>
+        <label>结束（秒）<input type="number" class="end" step="0.01" min="1" inputmode="decimal"></label>
+      </div>
+      <div class="line audition">
+        <div class="tabs">
+          <button type="button" class="part">试听选区</button>
+          <button type="button" class="whole">完整音频</button>
+        </div>
+        <button type="button" class="link mark" hidden>设为起点</button>
+      </div>
+    </div>
+    <audio controls hidden aria-label="参考音频试听"></audio>
+    <label>参考文本（可选）<textarea rows="2" maxlength="2000" placeholder="填写选中片段的内容，留空自动转写"></textarea></label>
+    <label class="check"><input type="checkbox" checked>去除参考音频中的长停顿</label>
+  </template>
+</body>
+</html>

@@ -25,13 +25,18 @@ Usage:
 
 import argparse
 import logging
+import secrets
+import socket
 from typing import Any, Dict
 
 import gradio as gr
 import numpy as np
 import torch
+import uvicorn
+from gradio import http_server, networking
 
 from omnivoice import OmniVoice, OmniVoiceGenerationConfig
+from omnivoice.cli.studio_web import build_studio
 from omnivoice.utils.common import get_best_device
 from omnivoice.utils.lang_map import LANG_NAMES, lang_display_name
 
@@ -105,7 +110,7 @@ _ATTR_INFO = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omnivoice-demo",
-        description="Launch a Gradio demo for OmniVoice.",
+        description="Launch the authenticated OmniVoice studio.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
@@ -125,8 +130,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Root path for reverse proxy.",
     )
-    parser.add_argument(
+    exposure = parser.add_mutually_exclusive_group()
+    exposure.add_argument(
         "--share", action="store_true", default=False, help="Create public link."
+    )
+    exposure.add_argument(
+        "--also-local",
+        action="store_true",
+        help="Also listen on 127.0.0.1 when binding a specific LAN IPv4 address.",
     )
     parser.add_argument(
         "--no-asr",
@@ -523,14 +534,48 @@ def main(argv=None) -> int:
     )
     print("Model loaded.")
 
-    demo = build_demo(model, checkpoint)
+    # Keep build_demo available for embedded Gradio users. The CLI serves only
+    # the authenticated studio so no alternate file or inference routes exist.
+    app = build_studio(model, _ALL_LANGUAGES, _CATEGORIES, root_path=args.root_path)
+    if args.also_local and args.ip not in ("0.0.0.0", "127.0.0.1"):
+        # Share the same model, job queue and login gate across both addresses.
+        # Explicit listeners keep unrelated interfaces such as VPNs closed.
+        local = ("127.0.0.1", args.port)
+        lan = (args.ip, args.port)
+        try:
+            with (
+                socket.create_server(local) as loopback,
+                socket.create_server(lan) as network,
+            ):
+                for address in (local, lan):
+                    logging.info(
+                        "OmniVoice studio listening at http://%s:%d/", *address
+                    )
+                config = uvicorn.Config(app, access_log=False, proxy_headers=False)
+                uvicorn.Server(config).run(sockets=[loopback, network])
+        except KeyboardInterrupt:
+            logging.info("Stopping OmniVoice studio")
+        except OSError as exc:
+            logging.error("Cannot start studio on %s and %s: %s", local, lan, exc)
+            return 1
+        return 0
 
-    demo.queue().launch(
-        server_name=args.ip,
-        server_port=args.port,
-        share=args.share,
-        root_path=args.root_path,
+    host, port, url, server = http_server.start_server(
+        app, server_name=args.ip, server_port=args.port
     )
+    logging.info("OmniVoice studio listening at %s", url)
+    try:
+        if args.share:
+            # Only expose the same authenticated listener on explicit request.
+            public = networking.setup_tunnel(
+                host, port, secrets.token_urlsafe(32), None, None
+            )
+            logging.info("Shared studio URL: %s", public)
+        server.thread.join()
+    except KeyboardInterrupt:
+        logging.info("Stopping OmniVoice studio")
+    finally:
+        server.close()
     return 0
 
 
