@@ -54,7 +54,7 @@ def process_one(hypothesis: str, truth: str, post_process, lang: str = None) -> 
         truth_processed = post_process(truth)
         hypothesis_processed = post_process(hypothesis)
     measures = compute_measures(truth_processed, hypothesis_processed)
-    word_num = len(truth_processed.split(" "))
+    word_num = measures["hits"] + measures["substitutions"] + measures["deletions"]
     return {
         "truth": truth_processed,
         "hypo": hypothesis_processed,
