@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import random
+import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
@@ -301,6 +302,20 @@ class WrappedIterableDataset(IterableDataset):
         raise NotImplementedError
 
 
+def _normalize_tar_url(tar_path: str) -> str:
+    """Convert bare Windows drive paths to ``file:`` URLs for WebDataset.
+
+    In ``webdataset`` 1.x on Windows, bare paths like ``C:\\...`` fail with
+    ``no gopen handler defined`` (drive letter parsed as URL scheme), while
+    ``file:///C:/...`` fails in ``cache.py`` because ``open(parsed.path)``
+    receives ``'/C:/...'``. ``file:C:/...`` produces ``scheme='file'`` with
+    ``path='C:/...'`` and preserves spaces without percent-encoding.
+    """
+    if re.match(r"^[a-zA-Z]:[\\/]", tar_path):
+        return "file:" + tar_path.replace("\\", "/")
+    return tar_path
+
+
 class WebDatasetReader(IterableDataReader):
     def __init__(
         self,
@@ -318,8 +333,9 @@ class WebDatasetReader(IterableDataReader):
         self.num_items = 0
         self.num_seconds = 0.0
         for tar_path, label_jsonl_path, num_items, num_seconds in manifests:
-            self.orig_urls.append(tar_path)
-            self.tar_to_label[tar_path] = label_jsonl_path
+            tar_url = _normalize_tar_url(tar_path)
+            self.orig_urls.append(tar_url)
+            self.tar_to_label[tar_url] = label_jsonl_path
             self.num_items += num_items
             self.num_seconds += num_seconds
         self.urls = self.orig_urls.copy()
