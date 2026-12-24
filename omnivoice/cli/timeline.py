@@ -48,6 +48,26 @@ def _decode(raw):
         return raw.decode("gb18030")
 
 
+_MARKUP_START = re.compile(r"<|\{\\")
+
+
+def _spoken_text(body):
+    # Match the first closing delimiter, including across nested openers.
+    # After the last closer, unmatched openers are literal text. Skipping
+    # those searches keeps malformed cues linear even with mixed tag types.
+    last = {"<": body.rfind(">"), "{": body.rfind("}")}
+    parts = []
+    cursor = 0
+    for marker in _MARKUP_START.finditer(body):
+        start = marker.start()
+        if cursor <= start < last[body[start]]:
+            parts.append(body[cursor:start])
+            closer = ">" if body[start] == "<" else "}"
+            cursor = body.index(closer, marker.end()) + 1
+    parts.append(body[cursor:])
+    return html.unescape("".join(parts)).strip()
+
+
 def parse_subtitles(raw: bytes) -> list[Cue]:
     if len(raw) > 2 * 1024 * 1024:
         raise InputError("字幕文件不能超过 2 MB。")
@@ -79,9 +99,7 @@ def parse_subtitles(raw: bytes) -> list[Cue]:
         start = _milliseconds(*match.groups()[:4])
         end = _milliseconds(*match.groups()[4:])
         # Styling, speaker labels and inline timestamps are not spoken content.
-        text = html.unescape(
-            re.sub(r"<[^>]*>|\{\\[^}]*\}", "", " ".join(lines[1:]))
-        ).strip()
+        text = _spoken_text(" ".join(lines[1:]))
         if not text or end <= start:
             raise InputError(f"第 {number} 条缺少正文或结束时间早于起始时间。")
         if end > _MAX_END or number > 5000 or end - start > 120000 or len(text) > 1000:

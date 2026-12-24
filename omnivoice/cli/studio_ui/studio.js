@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const all = selector => document.querySelectorAll(selector);
 const access = $("access"), studio = $("app"), modal = $("modal");
 let data, selectedPage = "make", timed = false, subtitle, limit = 20;
-let polling, busy = false;
+let busy = false;
 
 // Use text nodes for all transcript, file name and voice name values. They
 // may contain markup from a subtitle file or a manually entered name.
@@ -38,16 +38,24 @@ function failure(error) {
 }
 
 async function api(path, body, method = body ? "POST" : "GET") {
-  const response = await fetch(path, {method, body, headers: {"X-OmniVoice": "studio"}});
-  const result = await response.json().catch(() => ({}));
+  // A stalled status request should not strand the interface. Large uploads
+  // and subtitle previews have separate timing constraints.
+  const signal = method === "GET" ? AbortSignal.timeout?.(30000) : undefined;
+  const response = await fetch(path, {method, body, signal, headers: {"X-OmniVoice": "studio"}});
   if (response.status === 401 && path !== "login") {
     // Recreate the page on expiry to clear text, recordings and audio buffers.
     if (!studio.hidden) location.reload();
     access.hidden = false;
     return null;
   }
-  if (!response.ok) throw new Error(result.error || "操作失败，请稍后重试。");
-  return result;
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    const error = new Error(result.error || "操作失败，请稍后重试。");
+    error.status = response.status;
+    throw error;
+  }
+  // Truncated success responses are ambiguous, just like a network failure.
+  return response.json();
 }
 
 // The login cover uses a high-resolution interference pattern, independent
@@ -841,38 +849,80 @@ function generationStatus(job) {
   return parts.join(" · ");
 }
 
-async function watch(job) {
-  clearTimeout(polling);
+function retryable(error) {
+  return !error.status || error.status >= 500 || [408, 429].includes(error.status);
+}
+
+const waitForPoll = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function retryRead(read, allowMissing = false) {
+  // A status lookup can race an upload whose response was lost. A persistent
+  // 404 means this process has no result, including after a server restart.
+  let delay = 1000, misses = 0;
+  while (true) {
+    try { return await read(); }
+    catch (error) {
+      const pending = allowMissing && error.status === 404 && ++misses < 4;
+      if (!pending && !retryable(error)) throw error;
+      statusMessage("连接中断，正在重新确认任务状态…");
+      await waitForPoll(delay);
+      delay = Math.min(delay * 2, 10000);
+    }
+  }
+}
+
+async function watch(jobId, job, own = true) {
+  // Only retry reads. Replaying an ambiguous POST could duplicate a recording.
+  const read = () => api("job?job_id=" + jobId);
+  if (!job) job = await retryRead(read, true);
+  while (job) {
+    if (job.job_id !== jobId || typeof job.busy !== "boolean") {
+      throw new Error("任务状态无效。");
+    }
+    if (!job.busy) break;
+    statusMessage(job.group === "voices" ? "正在添加声音…" : generationStatus(job));
+    await waitForPoll(1000);
+    job = await retryRead(read);
+  }
   if (!job) return;
-  const importing = job.group === "voices";
-  setBusy(job.busy, importing);
-  if (job.busy) {
-    statusMessage(importing ? "正在添加声音…" : generationStatus(job));
-    // A refresh can reattach to the running job without submitting it again.
-    polling = setTimeout(async () => {
-      try { await watch(await api("job")); }
-      catch (error) { setBusy(false); failure(error); }
-    }, 1000);
+  statusMessage();
+  if (job.error) {
+    if (own) failure(new Error(job.error));
     return;
   }
-  statusMessage();
-  if (job.error) return failure(new Error(job.error));
+  // A tab opened during another tab's job only refreshes its library.
+  // Never select a voice or reset a form on that tab's behalf.
+  const importing = job.group === "voices";
+  await retryRead(() => refresh(own && importing ? job.id : null));
+  if (!own) return statusMessage();
   if (importing) {
     modal.close();
     $("add").reset();
     reference.reset();
   }
-  await refresh(importing ? job.id : null);
   statusMessage(importing ? "声音已保存并选中。" : "配音已保存到历史记录。");
   if (!importing && selectedPage === "make") $("tracks").scrollIntoView({block:"nearest"});
 }
 
 async function submit(route, form, options) {
-  // Start feedback during the upload, before the first job response.
-  setBusy(true, route === "voices");
+  if (busy) return;
+  // getRandomValues is also available on private VPN origins without TLS.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const jobId = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+  form.set("job_id", jobId);
   form.set("options", JSON.stringify(options));
-  try { await watch(await api(route, form)); }
-  catch (error) { setBusy(false); failure(error); }
+  setBusy(true, route === "voices");
+  try {
+    let job;
+    try { job = await api(route, form); }
+    catch (error) {
+      if (!retryable(error)) throw error;
+    }
+    await watch(jobId, job);
+  } catch (error) {
+    statusMessage();
+    failure(error);
+  } finally { setBusy(false); }
 }
 
 $("add").onsubmit = event => {
@@ -922,8 +972,17 @@ async function init() {
   access.hidden = true;
   studio.hidden = false;
   page("make");
-  const job = await api("job");
-  if (job?.busy) await watch(job);
+  // Block submission while checking for an already active worker.
+  setBusy(true);
+  try {
+    const job = await retryRead(() => api("job"));
+    statusMessage();
+    if (job?.busy) {
+      setBusy(true, job.group === "voices");
+      await watch(job.job_id, job, false);
+    }
+  } catch (error) { failure(error); }
+  finally { setBusy(false); }
 }
 
 init().catch(error => {

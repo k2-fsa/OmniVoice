@@ -1,19 +1,23 @@
 """Exercise the studio boundary without downloading model weights."""
 
+import asyncio
+import os
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import soundfile as sf
 import torch
 from fastapi.testclient import TestClient
 
+from omnivoice.cli import demo
 from omnivoice.cli.studio import Settings, Studio, prepare_reference
 from omnivoice.cli.studio_web import COOKIE, build_studio
 from omnivoice.cli.timeline import Cue, InputError, parse_subtitles, render_timeline
@@ -23,6 +27,9 @@ from omnivoice.models.omnivoice import OmniVoice, OmniVoiceGenerationConfig
 @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is needed for audio imports")
 class ReferenceTest(unittest.TestCase):
     def test_extract_video_for_selection(self):
+        self._check_video_selection()
+
+    def _check_video_selection(self):
         # Use a real MP4 with the index at the end, a test tone and
         # a second audio track. The editor must reach beyond the voice limit
         # and let the user select speech from the first track only.
@@ -68,6 +75,7 @@ class ReferenceTest(unittest.TestCase):
             )
             secret = secrets.token_urlsafe(20)
             credentials = dict(username="owner", secret=secret, confirm=secret)
+            credentials["code"] = (root / "setup-code.txt").read_text().strip()
             self.assertEqual(client.post("/setup", data=credentials).status_code, 200)
             # Preview is private even before a voice exists. Check the cache
             # policy on the binary response as well as the login boundary.
@@ -91,7 +99,18 @@ class ReferenceTest(unittest.TestCase):
             self.assertEqual(client.get("/library").json()["voices"], [])
             self.assertEqual(client.get("/job").json(), {})
 
+    @patch("omnivoice.cli.studio._input_protocols", return_value={b"cache", b"pipe"})
+    def test_seekable_fallback(self, protocols):
+        # Both seekable paths need to read packets before a trailing index.
+        # Force the compatibility path even on machines with a newer FFmpeg.
+        self._check_trailing_index()
+        self._check_video_selection()
+        self.assertTrue(protocols.called)
+
     def test_m4a_trailing_index(self):
+        self._check_trailing_index()
+
+    def _check_trailing_index(self):
         # A tiny M4A can fit entirely in the demuxer's input buffer, masking
         # the need to seek. Use enough stereo audio to exceed that buffer.
         with tempfile.TemporaryDirectory() as temp:
@@ -270,13 +289,15 @@ id
             self.assertFalse((root / "audio.wav").exists())
             self.assertFalse((root / "audio.raw").exists())
             studio = Studio(model, root)
-            studio._generate(root, Settings(batch_size=1), None, subtitle)
+            _, cache = studio._generate(root, Settings(batch_size=1), None, subtitle)
             self.assertEqual(calls, [["A", "B"], ["B"], ["B"]])
             self.assertEqual(studio.status()["restored"], 1)
             # Cached clips must not include the mixed, overlapping window.
             actual, _ = sf.read(root / "audio.wav")
             np.testing.assert_array_equal(actual, np.repeat([0.25, 0.5, 0.25], 50))
-            self.assertFalse(any((root / ".subtitle-work").iterdir()))
+            # The staged track is not yet visible in history. Both clips
+            # must still be available if publication is interrupted here.
+            self.assertEqual({item.name for item in cache.iterdir()}, {"0", "1"})
 
     def test_cache_identity(self):
         # Reusing a different voice or changed script would publish the
@@ -290,6 +311,48 @@ id
             self.assertNotEqual(
                 second, studio._subtitle_cache(Settings(), b"other", b"second")
             )
+
+    def test_publish_retry_and_job_identity(self):
+        # Run synchronously so we can inspect the exact boundary between
+        # publishing a recording and accepting a new request from another tab.
+        with tempfile.TemporaryDirectory() as temp:
+            model = SimpleNamespace(
+                sampling_rate=24000, generate=MagicMock(return_value=[np.ones(24000)])
+            )
+            studio = Studio(model, Path(temp))
+            subtitle = ("test.srt", b"00:00:00,000 --> 00:00:01,000\nTest")
+            args = ("history", Settings(), None, subtitle)
+            first, second = "a" * 32, "b" * 32
+            with patch("omnivoice.cli.studio.threading.Thread"):
+                studio.submit(*args, job_id=first)
+                with self.assertRaises(InputError):
+                    studio.submit(*args, job_id=second)
+                # Simulate failure after rendering, when metadata is written.
+                with (
+                    patch.object(Path, "write_text", side_effect=OSError),
+                    self.assertLogs("omnivoice.cli.studio", level="ERROR"),
+                ):
+                    studio._run(*args)
+                self.assertEqual(studio.entries("history"), [])
+                studio.submit(*args, job_id=second)
+                studio._run(*args)
+            model.generate.assert_called_once()
+            self.assertIn("error", studio.status(first))
+            self.assertEqual(
+                studio.status(second)["id"], studio.entries("history")[0]["id"]
+            )
+            self.assertEqual(studio.status("c" * 32), {})
+            self.assertFalse(any((Path(temp) / ".subtitle-work").iterdir()))
+
+    def test_markup_and_long_unclosed_tags(self):
+        # Preserve literal, unclosed text and decode entities only after
+        # stripping WebVTT and ASS markup.
+        timing = b"00:00:00,000 --> 00:00:01,000\n"
+        body = rb"<v Bob>{\i1}A &amp; B</v> <open"
+        self.assertEqual(parse_subtitles(timing + body)[0].text, "A & B <open")
+        for marker in (b"<", b"{\\"):
+            with self.assertRaises(InputError):
+                parse_subtitles(timing + marker * 128000)
 
     def test_srt_and_invalid_blocks(self):
         valid = "1\r\n00:00:01,210 --> 00:00:02,005\r\n你好"
@@ -305,7 +368,161 @@ id
                 parse_subtitles(invalid.encode())
 
 
+class ListenerTest(unittest.TestCase):
+    def test_busy_port_before_model_load(self):
+        # Hold the real port through startup so a failed bind cannot fall
+        # through to model loading or silently select another port.
+        with (
+            socket.create_server(("127.0.0.1", 0)) as occupied,
+            patch.object(demo.OmniVoice, "from_pretrained") as load,
+            self.assertLogs(level="ERROR") as logs,
+        ):
+            port = str(occupied.getsockname()[1])
+            self.assertEqual(demo.main(["--port", port]), 1)
+            self.assertIn(f"127.0.0.1:{port}", logs.output[-1])
+            load.assert_not_called()
+
+    def _launch(self, root, *options):
+        # Load the real Uvicorn middleware stack without starting a tunnel,
+        # downloading weights or touching the owner's studio directory.
+        with (
+            patch.dict(os.environ, {"FORWARDED_ALLOW_IPS": "*"}),
+            patch.object(demo.logging, "basicConfig"),
+            patch.object(
+                demo.OmniVoice,
+                "from_pretrained",
+                return_value=SimpleNamespace(sampling_rate=24000),
+            ),
+            patch.object(
+                demo,
+                "build_studio",
+                side_effect=lambda *a, **kw: build_studio(*a, root=root, **kw),
+            ),
+            patch.object(demo.networking, "setup_tunnel") as tunnel,
+            patch.object(demo.uvicorn, "Server") as server,
+        ):
+            self.assertEqual(demo.main(["--device", "cpu", "--port", "0", *options]), 0)
+            self.assertEqual(tunnel.called, "--share" in options)
+            config = server.call_args.args[0]
+            config.load()
+            return config.loaded_app
+
+    def test_forwarding_policy(self):
+        # Direct and shared listeners use the transport peer. Only the
+        # designated proxy may supply a browser address and HTTPS scheme.
+        for options, peer, forwarded, secure in (
+            (("--ip", "localhost", "--also-local"), "127.0.0.1", False, False),
+            (("--share",), "127.0.0.1", False, True),
+            (("--trusted-proxy", "192.0.2.1"), "127.0.0.1", False, False),
+            (("--trusted-proxy", "192.0.2.1"), "192.0.2.1", True, True),
+        ):
+            with (
+                self.subTest(options=options, peer=peer),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                root = Path(temp)
+                client = TestClient(
+                    self._launch(root, *options),
+                    client=(peer, 1234),
+                    headers={"X-OmniVoice": "studio", "X-Forwarded-Proto": "https"},
+                )
+                secret = secrets.token_urlsafe(20)
+                login = dict(username="owner", secret=secret)
+                setup = dict(
+                    login,
+                    confirm=secret,
+                    code=(root / "setup-code.txt").read_text().strip(),
+                )
+                response = client.post("/setup", data=setup)
+                self.assertEqual("Secure" in response.headers["set-cookie"], secure)
+                # Distinct forwarded clients get independent budgets only
+                # when their identity comes from the configured peer.
+                with patch(
+                    "omnivoice.cli.studio_web.Account.verify", return_value=False
+                ):
+                    for index in range(9):
+                        response = client.post(
+                            "/login",
+                            data=login,
+                            headers={"X-Forwarded-For": f"192.0.2.{index + 10}"},
+                        )
+                        expected = 401 if forwarded or index < 8 else 429
+                        self.assertEqual(response.status_code, expected)
+
+
 class AccessTest(unittest.TestCase):
+    def test_stream_limit(self):
+        # Deliver a multipart body in multiple ASGI events. The over-budget
+        # chunk must be rejected before the parser consumes it or calls setup.
+        with tempfile.TemporaryDirectory() as temp:
+            app = build_studio(SimpleNamespace(sampling_rate=24000), [], {}, Path(temp))
+            headers = [
+                (b"x-omnivoice", b"studio"),
+                (b"content-type", b"multipart/form-data; boundary=test"),
+            ]
+            scope = dict(
+                type="http",
+                method="POST",
+                path="/setup",
+                query_string=b"",
+                headers=headers,
+                http_version="1.1",
+                asgi={"spec_version": "2.4"},
+            )
+            prefix = b'--test\r\nContent-Disposition: form-data; name="part"; filename="test"\r\n\r\n'
+
+            async def send(event):
+                if event["type"] == "http.response.start":
+                    statuses.append(event["status"])
+
+            async def receive():
+                if not chunks:
+                    return {"type": "http.disconnect"}
+                chunk = chunks.pop(0)
+                return {
+                    "type": "http.request",
+                    "body": chunk,
+                    "more_body": bool(chunks),
+                }
+
+            # Check missing and inaccurate lengths independently of transport.
+            for extra in ([], [(b"content-length", b"1")]):
+                statuses = []
+                chunks = [prefix + b"a" * 9000, b"b" * 9000, b"\r\n--test--\r\n"]
+                asyncio.run(app(dict(scope, headers=headers + extra), receive, send))
+                self.assertEqual(statuses, [413])
+                self.assertFalse((Path(temp) / "account.json").exists())
+
+    def test_peer_throttling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = build_studio(SimpleNamespace(sampling_rate=24000), [], {}, root)
+            headers = {"X-OmniVoice": "studio"}
+            owner = TestClient(
+                app,
+                base_url="https://localhost",
+                headers=headers,
+                client=("127.0.0.1", 1234),
+            )
+            other = TestClient(app, headers=headers, client=("192.0.2.10", 1234))
+            secret = secrets.token_urlsafe(20)
+            login = dict(username="owner", secret=secret)
+            setup = dict(
+                login,
+                confirm=secret,
+                code=(root / "setup-code.txt").read_text().strip(),
+            )
+            response = owner.post("/setup", data=setup)
+            self.assertIn("Secure", response.headers["set-cookie"])
+            owner.post("/logout")
+            # An unrelated peer exhausting its own budget must not lock out
+            # the legitimate owner. Avoid repeated password hashing here.
+            with patch("omnivoice.cli.studio_web.Account.verify", return_value=False):
+                for _ in range(8):
+                    self.assertEqual(other.post("/login", data=login).status_code, 401)
+                self.assertEqual(other.post("/login", data=login).status_code, 429)
+            self.assertEqual(owner.post("/login", data=login).status_code, 200)
+
     def test_remote_setup_and_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -364,8 +581,15 @@ class AccessTest(unittest.TestCase):
 
             # Both the browser-origin guard and a valid login are necessary.
             login = {"username": "owner", "secret": secrets.token_urlsafe(20)}
-            self.assertFalse(client.get("/login").json()["needsCode"])
-            setup = dict(login, confirm="mismatch")
+            # Loopback peers include reverse proxies, so even localhost needs
+            # the single-use code before the first owner can be created.
+            self.assertTrue(client.get("/login").json()["needsCode"])
+            setup = dict(login, confirm=login["secret"])
+            self.assertEqual(
+                client.post("/setup", data=setup, headers=headers).status_code, 403
+            )
+            setup["code"] = (root / "setup-code.txt").read_text().strip()
+            setup["confirm"] = "mismatch"
             self.assertEqual(
                 client.post("/setup", data=setup, headers=headers).status_code, 400
             )

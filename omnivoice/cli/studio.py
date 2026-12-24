@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -51,6 +52,44 @@ class Settings(BaseModel):
     postprocess: bool = True
 
 
+@lru_cache(maxsize=1)
+def _input_protocols():
+    # Some distributions omit fd even when FFmpeg itself is installed.
+    # Check input support specifically, since the output list can differ.
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-protocols"],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except FileNotFoundError as exc:
+        raise InputError("未找到 FFmpeg，请安装后重试。") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Cannot query FFmpeg protocols: %s", type(exc).__name__)
+        raise InputError("无法检查 FFmpeg 支持的协议，请检查安装。") from exc
+    return frozenset(result.stdout.partition(b"Output:")[0].split())
+
+
+def seekable_input():
+    # Keep nested playlist references away from local files and network URLs.
+    # A cache over the bounded stdin stream permits backward seeks to packets
+    # preceding a trailing index, including on FFmpeg builds without fd.
+    protocols = _input_protocols()
+    if b"fd" in protocols:
+        return ["-protocol_whitelist", "fd", "-i", "fd:"]
+    if {b"cache", b"pipe"} <= protocols:
+        return [
+            "-protocol_whitelist",
+            "cache,pipe",
+            "-read_ahead_limit",
+            "-1",
+            "-i",
+            "cache:pipe:0",
+        ]
+    raise InputError("请安装支持 fd 或同时支持 cache 和 pipe 协议的 FFmpeg。")
+
+
 def prepare_reference(raw, path, rate):
     if not raw or len(raw) > 25 * 1024 * 1024:
         raise InputError("请选择不超过 25 MB 的参考音频。")
@@ -59,8 +98,12 @@ def prepare_reference(raw, path, rate):
     # able to seek back to the first packet, even without a filename on upload.
     seekable = raw[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
     try:
-        # fd: reads the inherited, seekable stdin without giving uploaded
-        # media access to other files or URLs. Other formats stay in memory.
+        # Both seekable readers consume stdin. Other formats stay in memory.
+        source_args = (
+            seekable_input()
+            if seekable
+            else ["-protocol_whitelist", "pipe", "-i", "pipe:0"]
+        )
         with tempfile.TemporaryFile() if seekable else nullcontext() as source:
             if source is not None:
                 source.write(raw)
@@ -71,10 +114,7 @@ def prepare_reference(raw, path, rate):
                     "ffmpeg",
                     "-v",
                     "error",
-                    "-protocol_whitelist",
-                    "fd" if seekable else "pipe",
-                    "-i",
-                    "fd:" if seekable else "pipe:0",
+                    *source_args,
                     "-t",
                     "60.1",
                     "-vn",
@@ -118,6 +158,9 @@ class Studio:
         self.rate = model.sampling_rate
         self.lock = threading.Lock()
         self.job = {}
+        # Retain only small terminal snapshots. A slower tab must still see
+        # its own result after a different tab starts the next job.
+        self.finished = {}
         for group in (VOICES, HISTORY):
             (root / group).mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -147,11 +190,24 @@ class Studio:
             shutil.rmtree(self.folder(group, key))
         logger.info("Deleted %s entry %s", group, key)
 
-    def submit(self, operation, *args):
+    def submit(self, operation, *args, job_id=None):
+        # The browser chooses the correlation ID before upload, so a lost
+        # response can be reconciled without resubmitting the audio.
+        job_id = job_id or uuid.uuid4().hex
+        if not re.fullmatch("[0-9a-f]{32}", job_id):
+            raise InputError("任务编号无效。")
         with self.lock:
             if self.job.get("busy"):
                 raise InputError("已有任务正在处理，请稍后再试。")
-            self.job = {"busy": True, "done": 0, "total": 1, "group": operation}
+            if job_id in self.finished:
+                raise InputError("该任务已提交，请查看处理结果。")
+            self.job = {
+                "job_id": job_id,
+                "busy": True,
+                "done": 0,
+                "total": 1,
+                "group": operation,
+            }
             worker = threading.Thread(
                 target=self._run, args=(operation, *args), daemon=True
             )
@@ -166,10 +222,11 @@ class Studio:
             # Failed jobs leave no playable partial file or history item.
             with tempfile.TemporaryDirectory(dir=self.root) as temp:
                 folder = Path(temp)
+                cache = None
                 if group == VOICES:
                     info = self._add_voice(folder, *args)
                 else:
-                    info = self._generate(folder, *args)
+                    info, cache = self._generate(folder, *args)
                 info.update(
                     id=key,
                     created=time.time(),
@@ -179,6 +236,13 @@ class Studio:
                     json.dumps(info, ensure_ascii=False), encoding="utf-8"
                 )
                 os.replace(folder, self.root / group / key)
+            # Only a published history entry supersedes the checkpoints.
+            # A cleanup failure cannot invalidate the published recording.
+            if cache is not None:
+                try:
+                    shutil.rmtree(cache)
+                except OSError:
+                    logger.warning("Cannot remove subtitle cache", exc_info=True)
             result = {"id": key}
             logger.info("Completed %s job %s", group, key)
         except InputError as exc:
@@ -188,7 +252,11 @@ class Studio:
             logger.exception("Failed %s job %s", group, key)
             result = {"error": "处理失败，请检查声音、文本和生成设置后重试。"}
         with self.lock:
-            self.job = {"busy": False, "group": group, **result}
+            job_id = self.job["job_id"]
+            self.job = {"job_id": job_id, "busy": False, "group": group, **result}
+            self.finished[job_id] = self.job
+            if len(self.finished) > 64:
+                del self.finished[next(iter(self.finished))]
 
     def _prompt(self, path, raw, settings):
         prepare_reference(raw, path, self.rate)
@@ -234,8 +302,11 @@ class Studio:
                 seconds = (now - self.started) / (done - restored)
                 self.estimated_end = now + seconds * (count - done)
 
-    def status(self):
+    def status(self, job_id=None):
         with self.lock:
+            # Unknown or expired IDs must never fall through to another job.
+            if job_id is not None and job_id != self.job.get("job_id"):
+                return self.finished.get(job_id, {}).copy()
             result = self.job.copy()
             if "batch" in result:
                 now = time.monotonic()
@@ -297,6 +368,7 @@ class Studio:
                 duration=duration,
             )
 
+        cache = None
         if cues:
             cache = self._subtitle_cache(settings, raw, subtitle[1])
             render_timeline(
@@ -308,12 +380,6 @@ class Studio:
                 settings.batch_size or 8,
                 cache,
             )
-            # A failed render leaves its completed cues for the next attempt.
-            # Cache cleanup must not turn a valid recording into a failed job.
-            try:
-                shutil.rmtree(cache)
-            except OSError:
-                logger.warning("Cannot remove subtitle cache", exc_info=True)
             title = Path(subtitle[0]).stem
         else:
             audio = synthesize(text, settings.duration)[0]
@@ -322,4 +388,4 @@ class Studio:
             sf.write(folder / AUDIO, audio, self.rate)
             title = " ".join(text.split())[:80]
         # Snapshot the name so deleting the voice never invalidates history.
-        return {"name": title, "voice": name, "cues": len(cues)}
+        return {"name": title, "voice": name, "cues": len(cues)}, cache

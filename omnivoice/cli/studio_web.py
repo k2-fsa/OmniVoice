@@ -9,16 +9,26 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from starlette._utils import get_route_path
+from starlette.exceptions import HTTPException
+from starlette.formparsers import MultiPartException
 
-from omnivoice.cli.studio import AUDIO, HISTORY, VOICES, Settings, Studio
+from omnivoice.cli.studio import (
+    AUDIO,
+    HISTORY,
+    VOICES,
+    Settings,
+    Studio,
+    seekable_input,
+)
 from omnivoice.cli.timeline import InputError, parse_subtitles
 
 logger = logging.getLogger(__name__)
@@ -26,7 +36,6 @@ ASSETS = Path(__file__).with_name("studio_ui")
 COOKIE = "omnivoice_session"
 SESSION_SECONDS = 12 * 3600
 PUBLIC = {"/", "/studio.js", "/studio.css", "/login", "/setup"}
-LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 ITERATIONS = 600_000
 # Only the explicit media extraction route accepts video-sized requests.
 # The returned mono PCM uses the same 24 kHz grid as the browser editor.
@@ -35,14 +44,54 @@ CLIP_RATE = 24000
 SOURCE_SECONDS = 3600
 
 
-def _local_setup(request):
-    # Check both the peer and the URL. A remote client supplying a localhost
-    # Host header must not be able to claim the account.
-    return (
-        request.client is not None
-        and request.client.host in LOOPBACK
-        and request.url.hostname in LOOPBACK
-    )
+class LimitedFormRoute(APIRoute):
+    """Enforce the request budget on the stream that feeds FastAPI's parser."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        # Only extraction accepts video-sized uploads. Authentication forms
+        # need space for short text fields and the multipart envelope only.
+        limit = {
+            "/setup": 16 * 1024,
+            "/login": 16 * 1024,
+            "/extract": SOURCE_LIMIT + 1024**2,
+        }.get(self.path, 28 * 1024**2)
+
+        async def limited(request):
+            if request.method != "POST" or self.path == "/logout":
+                return await handler(request)
+
+            size = request.headers.get("content-length", "")
+            message = "上传内容过大，请减小文件后重试。"
+            if size and (
+                not size.isascii()
+                or not size.isdecimal()
+                or len(size) > 10
+                or int(size) > limit
+            ):
+                return _error(message, 413)
+            remaining = limit
+
+            async def receive():
+                nonlocal remaining
+                event = await request.receive()
+                remaining -= len(event.get("body", b""))
+                if remaining < 0:
+                    # Starlette closes partial upload spools on this exception.
+                    # Never feed the oversized chunk to the form parser.
+                    raise MultiPartException(message)
+                return event
+
+            try:
+                return await handler(Request(request.scope, receive))
+            except HTTPException:
+                # Starlette maps multipart failures to 400. Restore 413 only
+                # for this reader's limit, preserving other parser errors.
+                if remaining < 0:
+                    return _error(message, 413)
+                raise
+
+        return limited
 
 
 def _publish(path, content):
@@ -74,15 +123,13 @@ class Account:
         self.path = root / "account.json"
         self.code_path = root / "setup-code.txt"
         if self.pending:
-            # The code is only needed for first use from another device.
-            # Reuse it after restart until account creation succeeds.
+            # A forwarder can present a loopback address for a remote browser.
+            # Require proof of host access on every first setup, even locally.
             try:
                 _publish(self.code_path, secrets.token_hex(8) + "\n")
             except FileExistsError:
                 logger.debug("Reusing pending studio setup code")
-            logger.info(
-                "Studio awaiting setup. Remote setup code file: %s", self.code_path
-            )
+            logger.info("Studio awaiting setup. Setup code file: %s", self.code_path)
 
     @property
     def pending(self):
@@ -164,10 +211,7 @@ def _extract_pcm(source):
         "-v",
         "error",
         "-xerror",
-        "-protocol_whitelist",
-        "fd",
-        "-i",
-        "fd:",
+        *seekable_input(),
         # Map the first audio stream even if another is marked default.
         "-map",
         "0:a:0",
@@ -217,7 +261,9 @@ def _extract_pcm(source):
         raise InputError("无法提取音频，请确认文件完整且包含音轨。") from exc
 
 
-def build_studio(model, languages, categories, root=None, root_path=""):
+def build_studio(
+    model, languages, categories, root=None, root_path="", *, secure_cookies=False
+):
     root = root or Path.home() / ".omnivoice" / "studio"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     owner = Account(root)
@@ -225,10 +271,11 @@ def build_studio(model, languages, categories, root=None, root_path=""):
     extract_lock = asyncio.Lock()
     studio = Studio(model, root)
     app = FastAPI(openapi_url=None, root_path=root_path or "")
+    app.router.route_class = LimitedFormRoute
     # Session IDs are random, revocable and invalidated on process restart.
     # Access to both collections and to byte-range requests uses the same gate.
     sessions = {}
-    attempts = deque()
+    attempts = OrderedDict()
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
@@ -242,15 +289,6 @@ def build_studio(model, languages, categories, root=None, root_path=""):
         if request.method not in {"GET", "HEAD"}:
             if request.headers.get("x-omnivoice") != "studio":
                 return _error("请求来源无效。", 403)
-            # Only upload routes consume a body. Browsers may omit the length
-            # on empty DELETE and logout requests.
-            if request.method == "POST" and path != "/logout":
-                size = request.headers.get("content-length", "")
-                # Allow for the multipart envelope without changing the
-                # existing limits on voice creation and generation.
-                limit = SOURCE_LIMIT + 1024**2 if path == "/extract" else 28 * 1024**2
-                if not size.isdecimal() or int(size) > limit:
-                    return _error("上传内容过大，请减小文件后重试。", 413)
         response = await call_next(request)
         response.headers.update(
             {
@@ -289,19 +327,25 @@ def build_studio(model, languages, categories, root=None, root_path=""):
             "authenticated": sessions.get(request.cookies.get(COOKIE), 0)
             > time.monotonic(),
             "setup": owner.pending,
-            "needsCode": owner.pending and not _local_setup(request),
+            "needsCode": owner.pending,
         }
 
-    def throttled():
-        now = time.monotonic()
-        # A single account has a single failure budget, independent of proxy IPs.
-        while attempts and attempts[0] < now - 60:
-            attempts.popleft()
-        return len(attempts) >= 8
+    def failures(request):
+        # Use the transport peer provided by the ASGI server, never arbitrary
+        # forwarded headers. Bound memory even with many distinct clients.
+        peer = request.client.host if request.client else None
+        recent = attempts.pop(peer, deque(maxlen=8))
+        attempts[peer] = recent
+        if len(attempts) > 1024:
+            attempts.popitem(last=False)
+        cutoff = time.monotonic() - 60
+        while recent and recent[0] <= cutoff:
+            recent.popleft()
+        return recent
 
     def open_session(request):
         now = time.monotonic()
-        attempts.clear()
+        failures(request).clear()
         for old in list(sessions):
             if sessions[old] <= now or old == request.cookies.get(COOKIE):
                 del sessions[old]
@@ -314,7 +358,9 @@ def build_studio(model, languages, categories, root=None, root_path=""):
             max_age=SESSION_SECONDS,
             httponly=True,
             samesite="strict",
-            secure=request.url.scheme == "https",
+            # A public HTTPS tunnel terminates TLS before the local hop.
+            # Protect its cookie without trusting client-supplied headers.
+            secure=secure_cookies or request.url.scheme == "https",
         )
         logger.info("Studio login successful")
         return response
@@ -332,13 +378,13 @@ def build_studio(model, languages, categories, root=None, root_path=""):
         async with auth_lock:
             if not owner.pending:
                 return _error(conflict, 409)
-            if not _local_setup(request):
-                if throttled():
-                    return _error("尝试次数过多，请稍后再试。", 429)
-                if not owner.accepts_code(code):
-                    attempts.append(time.monotonic())
-                    logger.warning("Remote studio setup rejected")
-                    return _error("设置码无效，请检查后重试。", 403)
+            recent = failures(request)
+            if len(recent) >= recent.maxlen:
+                return _error("尝试次数过多，请稍后再试。", 429)
+            if not owner.accepts_code(code):
+                recent.append(time.monotonic())
+                logger.warning("Studio setup rejected")
+                return _error("设置码无效，请检查后重试。", 403)
             if not username.isprintable() or not 1 <= len(username) <= 64:
                 return _error("请输入 1 至 64 个字符的账号。")
             if len(secret.strip()) < 12 or len(secret) > 256:
@@ -360,12 +406,13 @@ def build_studio(model, languages, categories, root=None, root_path=""):
         async with auth_lock:
             if owner.pending:
                 return _error("请先设置账号和密码。", 409)
-            if throttled():
+            recent = failures(request)
+            if len(recent) >= recent.maxlen:
                 return _error("尝试次数过多，请稍后再试。", 429)
             if len(secret) > 256 or not await asyncio.to_thread(
                 owner.verify, username.strip(), secret
             ):
-                attempts.append(time.monotonic())
+                recent.append(time.monotonic())
                 logger.warning("Studio login rejected")
                 return _error("账号或密码错误。", 401)
             return open_session(request)
@@ -388,8 +435,11 @@ def build_studio(model, languages, categories, root=None, root_path=""):
         }
 
     @app.get("/job")
-    def job():
-        return studio.status()
+    def job(job_id: str | None = None):
+        result = studio.status(job_id)
+        if job_id is not None and not result:
+            return _error("未找到该任务，请先检查语音库或历史记录。", 404)
+        return result
 
     @app.post("/extract")
     async def extract(source: UploadFile = File()):
@@ -406,30 +456,34 @@ def build_studio(model, languages, categories, root=None, root_path=""):
 
     @app.post("/voices")
     async def add_voice(
-        name: str = Form(), audio: UploadFile = File(), options: str = Form("{}")
+        name: str = Form(),
+        audio: UploadFile = File(),
+        options: str = Form("{}"),
+        job_id: str | None = Form(None),
     ):
         return studio.submit(
-            VOICES, name.strip(), await audio.read(), _settings(options)
+            VOICES, name.strip(), await audio.read(), _settings(options), job_id=job_id
         )
 
     @app.post("/preview")
     async def preview(subtitle: UploadFile = File()):
         # Preview and rendering share a parser; timestamps shown are the ones used.
         _, raw = await _subtitle(subtitle)
-        return parse_subtitles(raw)
+        return await asyncio.to_thread(parse_subtitles, raw)
 
     @app.post("/generate")
     async def generate(
         options: str = Form(),
         audio: UploadFile | None = None,
         subtitle: UploadFile | None = None,
+        job_id: str | None = Form(None),
     ):
         settings = _settings(options)
         if settings.voice:
             studio.folder(VOICES, settings.voice)
         raw = await audio.read() if audio else None
         subs = await _subtitle(subtitle) if subtitle else None
-        return studio.submit(HISTORY, settings, raw, subs)
+        return studio.submit(HISTORY, settings, raw, subs, job_id=job_id)
 
     @app.head("/media/{group}/{key}")
     @app.get("/media/{group}/{key}")

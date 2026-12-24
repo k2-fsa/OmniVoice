@@ -122,7 +122,7 @@ uv sync
 
 Try OmniVoice without coding:
 
-- Launch the [voice studio](#demo) with `omnivoice-demo --ip 0.0.0.0 --port 8001`.
+- Launch the [voice studio](#demo) with `omnivoice-demo --ip 127.0.0.1 --port 8001`.
 
 - Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
 
@@ -285,27 +285,40 @@ Three CLI entry points are provided. The CLI tools support all features availabl
 ### Demo
 
 ```bash
-omnivoice-demo --ip 0.0.0.0 --port 8001
+omnivoice-demo --ip 127.0.0.1 --port 8001
 ```
 
 Open [OmniVoice](http://127.0.0.1:8001/) on the host and choose your account
-name and password (12–256 characters). Setup signs you in automatically.
-Setting up from another device also requires the single-use code in
-`~/.omnivoice/studio/setup-code.txt` on the host. The studio stores a salted
-password hash in `~/.omnivoice/studio/account.json`. Sessions expire after
-12 hours or when the server restarts.
+name and password (12–256 characters). Enter the single-use code from
+`~/.omnivoice/studio/setup-code.txt` on the host to complete setup and
+sign in. The studio stores a salted password hash in
+`~/.omnivoice/studio/account.json`. Sessions expire after 12 hours or when
+the server restarts.
 
-The server listens on all IPv4 interfaces. From another network, open
-`http://<reachable-host-IP>:8001/` over a routed connection or VPN.
-Use `--ip 127.0.0.1` for local-only access. When upgrading, create your
-account once. The previous generated password and `OMNIVOICE_PASSWORD` no
-longer grant access. Existing voices and recordings remain available.
+The studio listens on loopback by default. For remote access, use an SSH
+tunnel (for example, `ssh -N -L 8001:127.0.0.1:8001 user@host`), an HTTPS
+reverse proxy on the host, or an encrypted VPN that protects the entire
+connection.
+For a VPN, bind `--ip` to the VPN address and restrict access to that interface.
+Never expose the HTTP listener directly to an untrusted network.
+
+By default, login attempts are limited by the connecting IP. Behind an HTTPS
+reverse proxy, use `--trusted-proxy <proxy-IP>` only if that address belongs
+exclusively to the proxy. Restrict direct access to the backend and configure
+the proxy to overwrite `X-Forwarded-For` and `X-Forwarded-Proto` with the
+client IP and scheme. This keeps login limits separate and marks HTTPS
+session cookies as secure. With `--share`, use the public HTTPS link.
+Connections through the tunnel share one login limit and require secure cookies.
+
+If you used a generated password or `OMNIVOICE_PASSWORD`, create an account
+once after upgrading. Existing accounts, voices and recordings remain available.
 
 - **语音库** — Under **添加声音**, record a sample or choose audio or video.
   Drag the waveform handles or enter start and end times to select 1–60 seconds.
   Use **完整音频 → 设为起点** to locate speech, then **试听选区** to check it.
   Only the selected clip is saved. Leave the transcript blank to use Whisper.
-  Install FFmpeg for reference audio. When local decoding is unavailable or the
+  Install FFmpeg with the `fd` input protocol or both `cache` and `pipe` for
+  seekable media. When local decoding is unavailable or the
   file exceeds 192 MiB, **上传到工作台提取音频** sends the source to the studio
   for temporary extraction (up to 1 GiB and one hour of audio).
 - **配音工作台** — Choose a saved voice, a temporary sample or voice design.
