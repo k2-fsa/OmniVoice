@@ -25,13 +25,20 @@ Usage:
 
 import argparse
 import logging
+import secrets
+import socket
+from contextlib import ExitStack
+from ipaddress import ip_address
 from typing import Any, Dict
 
 import gradio as gr
 import numpy as np
 import torch
+import uvicorn
+from gradio import networking
 
 from omnivoice import OmniVoice, OmniVoiceGenerationConfig
+from omnivoice.cli.studio_web import build_studio
 from omnivoice.utils.common import get_best_device
 from omnivoice.utils.lang_map import LANG_NAMES, lang_display_name
 
@@ -105,7 +112,7 @@ _ATTR_INFO = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omnivoice-demo",
-        description="Launch a Gradio demo for OmniVoice.",
+        description="Launch the authenticated OmniVoice studio.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
@@ -116,7 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device", default=None, help="Device to use. Auto-detected if not specified."
     )
-    parser.add_argument("--ip", default="0.0.0.0", help="Server IP (default: 0.0.0.0).")
+    parser.add_argument(
+        "--ip", default="127.0.0.1", help="Server IP (default: 127.0.0.1)."
+    )
     parser.add_argument(
         "--port", type=int, default=7860, help="Server port (default: 7860)."
     )
@@ -125,8 +134,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Root path for reverse proxy.",
     )
-    parser.add_argument(
+    exposure = parser.add_mutually_exclusive_group()
+    exposure.add_argument(
         "--share", action="store_true", default=False, help="Create public link."
+    )
+    exposure.add_argument(
+        "--also-local",
+        action="store_true",
+        help="Also listen on 127.0.0.1 when binding a specific LAN IPv4 address.",
+    )
+    exposure.add_argument(
+        "--trusted-proxy",
+        type=ip_address,
+        metavar="IP",
+        help="Accept forwarded client addresses and scheme only from this proxy IP.",
     )
     parser.add_argument(
         "--no-asr",
@@ -507,12 +528,50 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    device = args.device or get_best_device()
-
-    checkpoint = args.model
-    if not checkpoint:
+    # An explicit bind can be used on a VPN interface. The listener itself
+    # cannot determine whether the network encrypts the entire connection.
+    # Accept IPv6 literals in both socket and bracketed URL notation.
+    host = args.ip
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host.lower() == "localhost":
+        host = "127.0.0.1"
+    is_loopback = host in {"127.0.0.1", "::1"}
+    if not is_loopback:
+        logging.warning(
+            "Studio HTTP is unencrypted. Restrict remote access to an encrypted "
+            "VPN or use a loopback listener with HTTPS or an SSH tunnel."
+        )
+    if not args.model:
         parser.print_help()
         return 0
+
+    # Reserve the actual sockets before loading weights. A temporary port
+    # probe would leave a race and might test the wrong network interface.
+    hosts = [host]
+    if args.also_local and not is_loopback and host != "0.0.0.0":
+        hosts.append("127.0.0.1")
+    with ExitStack() as stack:
+        listeners = []
+        port = args.port
+        for address in hosts:
+            try:
+                family = socket.AF_INET6 if ":" in address else socket.AF_INET
+                listener = stack.enter_context(
+                    socket.create_server((address, port), family=family)
+                )
+            except (OSError, OverflowError) as exc:
+                logging.error("Cannot start studio on %s:%d: %s", address, port, exc)
+                return 1
+            listeners.append(listener)
+            # An ephemeral port must be shared by both listeners and the tunnel.
+            port = listener.getsockname()[1]
+        return _serve_studio(args, listeners)
+
+
+def _serve_studio(args, listeners):
+    device = args.device or get_best_device()
+    checkpoint = args.model
     logging.info(f"Loading model from {checkpoint}, device={device} ...")
     model = OmniVoice.from_pretrained(
         checkpoint,
@@ -523,14 +582,43 @@ def main(argv=None) -> int:
     )
     print("Model loaded.")
 
-    demo = build_demo(model, checkpoint)
-
-    demo.queue().launch(
-        server_name=args.ip,
-        server_port=args.port,
-        share=args.share,
+    # Keep build_demo available for embedded Gradio users. The CLI serves only
+    # the authenticated studio so no alternate file or inference routes exist.
+    app = build_studio(
+        model,
+        _ALL_LANGUAGES,
+        _CATEGORIES,
         root_path=args.root_path,
+        secure_cookies=args.share,
     )
+    # A loopback connection alone does not authenticate a proxy. In particular,
+    # the share tunnel provides no verified per-browser address. Ignore ambient
+    # FORWARDED_ALLOW_IPS and use the same policy for every listener.
+    proxy = args.trusted_proxy
+    config = uvicorn.Config(
+        app,
+        access_log=False,
+        proxy_headers=proxy is not None,
+        forwarded_allow_ips=str(proxy) if proxy else "",
+    )
+    for listener in listeners:
+        host, port = listener.getsockname()[:2]
+        display = f"[{host}]" if ":" in host else host
+        logging.info("OmniVoice studio listening at http://%s:%d/", display, port)
+    try:
+        if args.share:
+            # The tunnel targets the already bound studio socket only.
+            host, port = listeners[0].getsockname()[:2]
+            public = networking.setup_tunnel(
+                host, port, secrets.token_urlsafe(32), None, None
+            )
+            logging.info("Shared studio URL: %s", public)
+        uvicorn.Server(config).run(sockets=listeners)
+    except KeyboardInterrupt:
+        logging.info("Stopping OmniVoice studio")
+    except OSError as exc:
+        logging.error("Cannot start studio on %s:%d: %s", args.ip, args.port, exc)
+        return 1
     return 0
 
 

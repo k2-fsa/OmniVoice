@@ -1,0 +1,201 @@
+/* The editor and controls share a single surface; color marks selection
+   and playback actions, while timestamps stay readable across rows. */
+:root {
+  --blue: #384fda;
+  --ink: #18233a;
+  --muted: #62708a;
+  --line: #dee3ee;
+  --paper: #fff;
+  --wash: #f4f6fb;
+  font: 15px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--wash);
+  accent-color: var(--blue);
+}
+* { box-sizing: border-box; }
+[hidden], .symbols { display: none !important; }
+body, h1, h2, p { margin: 0; }
+button, input, textarea, select, a { font: inherit; color: inherit; }
+button, a { cursor: pointer; border: 0; background: none; padding: 0; text-decoration: none; }
+button, a, .brand { display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 550; }
+button:hover, a:hover, summary:hover { color: var(--blue); }
+button:disabled { opacity: .55; cursor: wait; }
+svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+h1 { font-size: 27px; letter-spacing: -.6px; }
+h2 { font-size: 19px; }
+small, .muted, .quiet { color: var(--muted); font-size: 13px; }
+.link { color: var(--blue); font-size: 14px; }
+:focus-visible, .drop:focus-within { outline: 3px solid #95a7ff; outline-offset: 3px; }
+.primary, .secondary { border-radius: 9px; padding: 9px 17px; font-size: 14px; }
+.primary { background: var(--blue); color: white; }
+.primary:hover { color: white; background: #243bbe; }
+/* Only the active job keeps full contrast. Other locked actions stay dim. */
+.primary[aria-busy=true] { opacity: 1; }
+.primary > span { display: inline-flex; align-items: center; gap: 8px; }
+.primary .processing, .primary[aria-busy=true] > span:first-child { display: none; }
+.primary[aria-busy=true] .processing { display: inline-flex; gap: 2px; }
+/* Static heights preserve the waveform when motion is reduced. */
+.processing i { width: 2px; height: 8px; background: currentColor; border-radius: 2px; }
+.processing i:nth-child(2) { height: 14px; animation-delay: -.6s; }
+.processing i:nth-child(3) { height: 18px; animation-delay: -.45s; }
+.processing i:nth-child(4) { height: 13px; animation-delay: -.3s; }
+.processing i:last-child { margin-right: 6px; animation-delay: -.15s; }
+
+/* The microphone request can take time. Reserve red for live capture only. */
+.record { white-space: nowrap; }
+.record.recording { color: #c32943; }
+.record.recording::before {
+  content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+}
+.record:disabled::before {
+  content: ""; width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+}
+/* Animate transforms so the controls and adjacent text stay in place. */
+@media (prefers-reduced-motion: no-preference) {
+  .processing i { animation: levels .9s ease-in-out infinite; }
+  .record.recording::before { animation: pulse 1.4s ease-in-out infinite; }
+  .record:disabled::before { animation: spin .8s linear infinite; }
+}
+@keyframes levels { 50% { transform: scaleY(.28); } }
+@keyframes pulse { 50% { transform: scale(1.24); opacity: .55; } }
+@keyframes spin { to { transform: rotate(1turn); } }
+.secondary { border: 1px solid var(--line); background: white; }
+.secondary:hover { border-color: var(--blue); }
+label { display: block; font-size: 14px; font-weight: 500; margin: 16px 0 0; }
+input:not([type=checkbox]), select, textarea {
+  display: block; width: 100%; border: 1px solid #d4dbea; border-radius: 8px;
+  padding: 10px; color: var(--ink); background: white; font-weight: 400; margin-top: 6px;
+}
+input:disabled { background: var(--wash); color: var(--muted); }
+textarea { resize: vertical; }
+::placeholder { color: #8490a6; }
+input[type=file] { font-size: 13px; }
+input::file-selector-button { border: none; background: #edf0ff; color: #283db9; padding: 6px 10px; border-radius: 5px; cursor: pointer; }
+.check { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+audio { width: 100%; height: 38px; display: block; }
+label + audio, .line + audio { margin-top: 12px; }
+.error, #status.error { color: #a12c35; background: #fff0f1; }
+.error:not(:empty), #status { font-size: 14px; padding: 10px 14px; border-radius: 8px; margin-top: 16px; }
+#status { background: #e5ebff; color: #23389f; }
+
+/* The waveform is drawn at the size of the cover, independent of form zoom. */
+#access { display: grid; min-height: 100dvh; grid-template-columns: 1.15fr 1fr; background: white; }
+.cover { position: relative; overflow: hidden; color: white; background: #293ec4; }
+.cover canvas { position: absolute; width: 100%; height: 100%; inset: 0; }
+.brand { font: 740 22px/1.2 "Avenir Next", system-ui, sans-serif; letter-spacing: -1px; }
+.brand svg { width: 30px; height: 30px; color: var(--blue); stroke-width: 2.6; }
+.cover .brand { position: relative; margin: 48px 8%; font-size: 28px; z-index: 1; }
+.cover svg { color: white; }
+#login { align-self: center; width: min(360px, 80%); margin: auto; }
+#login h1 { margin-bottom: 30px; }
+#login input { padding: 13px; font-size: 16px; }
+#login button, aside .primary, #save { width: 100%; padding: 13px; margin-top: 24px; font-size: 16px; }
+
+.wrap { width: min(1120px, 92%); margin: auto; }
+header { background: white; border-bottom: 1px solid var(--line); }
+header .wrap, nav, .heading, .line { display: flex; align-items: center; }
+header .wrap { height: 74px; gap: 8%; }
+nav { gap: 30px; height: 100%; }
+nav button { height: 100%; color: var(--muted); position: relative; }
+nav [aria-current] { color: var(--blue); }
+nav [aria-current]::after { position: absolute; content: ""; height: 3px; background: currentColor; bottom: 0; width: 100%; }
+#logout { margin-left: auto; }
+main { padding: 32px 0 56px; }
+.heading, .line { justify-content: space-between; gap: 12px; }
+.heading { margin-bottom: 18px; }
+.console, .list, dialog { background: white; border-radius: 16px; border: 1px solid var(--line); }
+.console { display: grid; grid-template-columns: minmax(0, 1fr) 340px; }
+.script, aside { min-width: 0; padding: 26px; }
+.script, #textPane, #subPane { display: flex; flex-direction: column; }
+#textPane, #subPane { flex: 1; min-height: 305px; }
+.tabs { display: flex; gap: 4px; padding: 4px; background: var(--wash); align-self: start; border-radius: 9px; }
+.tabs button { color: var(--muted); padding: 7px 18px; border-radius: 6px; font-size: 14px; }
+.tabs [aria-pressed=true] { color: var(--blue); background: white; box-shadow: 0 1px 4px #17285b20; }
+#text { flex: 1; border: 0; font-size: 18px; line-height: 1.9; padding: 12px 1px; resize: none; }
+#text:focus { outline: none; }
+#text:focus-visible { box-shadow: inset 0 -2px #a4b0ff; border-radius: 0; }
+#textPane .line { border-top: 1px solid var(--line); padding-top: 14px; }
+aside { border-left: 1px solid var(--line); }
+aside .link, #add .link { margin-top: 6px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
+details { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+summary { color: var(--muted); cursor: pointer; font-size: 14px; }
+.drop { position: relative; flex: 1; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; background: #f8faff; border: 1px dashed #b0bdee; border-radius: 12px; text-align: center; color: var(--muted); padding: 12px; }
+.drop svg { color: var(--blue); width: 34px; height: 34px; margin-bottom: 6px; }
+.drop strong { font-size: 17px; color: var(--ink); }
+.drop input { position: absolute; inset: 0; opacity: 0; height: 100%; cursor: pointer; }
+#summary { margin: 20px 0 10px; }
+#summary strong { overflow-wrap: anywhere; }
+#summary button { flex: none; }
+#timeline { max-height: 385px; overflow-y: auto; }
+#timeline p { border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+#timeline small { display: block; font-variant-numeric: tabular-nums; }
+#make:not([hidden]) ~ #history { margin-top: 30px; }
+#historyTitle.full { font-size: 27px; }
+.empty { text-align: center; padding: 34px 12px; color: var(--muted); }
+.row { display: grid; grid-template-columns: minmax(0,1fr) minmax(240px,35%) auto; align-items: center; gap: 22px; padding: 18px 22px; }
+.row + .row { border-top: 1px solid var(--line); }
+.row strong, .row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .actions { display: flex; align-items: center; gap: 12px; }
+.actions a, .remove { width: 34px; height: 36px; border-radius: 6px; }
+.actions a:hover, .remove:hover { background: var(--wash); }
+.remove:hover { color: #a12c35; }
+#more { display: flex; margin: 18px auto; }
+dialog { padding: 26px; width: min(460px,94%); color: inherit; }
+dialog::backdrop { background: #0f193c60; }
+#close { font-size: 25px; }
+
+/* Keep the editor compact until the source has a usable audio track. */
+dialog:has(.clip:not([hidden])) { width: min(580px, 94%); padding-block: 16px; }
+#add:has(.clip:not([hidden])) label { margin-top: 8px; }
+#add:has(.clip:not([hidden])) #save { margin-top: 14px; }
+#add:has(.clip:not([hidden])) input:not([type=checkbox]) { padding-block: 7px; }
+.media-note:not(:empty) { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.media-note.error:not(:empty) { color: #a12c35; }
+.clip { font-variant-numeric: tabular-nums; margin: 12px 0 6px; }
+.length { color: var(--blue); font-size: 14px; margin-right: auto; }
+.waveform {
+  position: relative; height: 70px; margin: 10px 14px 4px;
+  background: var(--wash); cursor: crosshair; touch-action: none; user-select: none;
+}
+.waveform canvas, .selection, .playhead { position: absolute; inset: 0; height: 100%; }
+.waveform canvas { width: 100%; pointer-events: none; }
+.selection { right: auto; border-block: 2px solid var(--blue); cursor: grab; }
+.selection:active { cursor: grabbing; }
+/* Handles face outwards so short selections remain editable at full scale. */
+.selection i {
+  position: absolute; top: -2px; bottom: -2px; width: 14px;
+  background: var(--blue); cursor: ew-resize;
+}
+.selection .left { right: 100%; border-radius: 6px 0 0 6px; }
+.selection .right { left: 100%; border-radius: 0 6px 6px 0; }
+.selection i::before { content: ""; position: absolute; inset: 0 -2px; }
+.selection i::after { content: ""; position: absolute; inset: 36% 6px; background: white; border-radius: 2px; }
+.playhead { width: 2px; background: #b93250; pointer-events: none; }
+.ruler { gap: 2px; }
+.ruler small { font-size: 12px; }
+.bounds label { margin-top: 6px; color: var(--muted); font-size: 13px; }
+.bounds input[type=number] { margin-top: 2px; padding: 6px 9px; font-size: 15px; }
+.audition { margin-top: 10px; flex-wrap: wrap; gap: 4px; }
+.audition .tabs button { padding: 4px 9px; font-size: 13px; }
+.audition .mark { white-space: nowrap; }
+.clip + audio { margin-top: 6px; }
+@media (max-width: 820px) {
+  .console { grid-template-columns: 1fr; }
+  .script, aside { padding: 20px; }
+  aside { border-left: 0; border-top: 1px solid var(--line); }
+  #textPane, #subPane { min-height: 220px; }
+  .row { grid-template-columns: minmax(0,1fr) auto; gap: 12px; padding: 16px; }
+  .row audio { grid-row: 2; grid-column: 1 / -1; }
+  #access { grid-template-columns: 1fr; grid-template-rows: 24vh auto; }
+  #login { margin: 40px auto; }
+  .cover .brand { margin-top: 22px; font-size: 22px; }
+  header .wrap { height: auto; flex-wrap: wrap; padding-top: 16px; }
+  nav { order: 3; width: 100%; height: 54px; justify-content: space-around; gap: 8px; }
+  main { padding-top: 22px; }
+  h1, #historyTitle.full { font-size: 22px; }
+  .heading button { padding: 8px 11px; }
+  dialog { padding-inline: 16px; }
+  .waveform { height: 64px; }
+}

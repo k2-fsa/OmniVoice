@@ -122,7 +122,7 @@ uv sync
 
 Try OmniVoice without coding:
 
-- Launch the local web UI: `omnivoice-demo --ip 0.0.0.0 --port 8001`
+- Launch the [voice studio](#demo) with `omnivoice-demo --ip 127.0.0.1 --port 8001`.
 
 - Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
 
@@ -278,17 +278,67 @@ Three CLI entry points are provided. The CLI tools support all features availabl
 
 | Command | Description | Source |
 |---|---|---|
-| `omnivoice-demo` | Interactive Gradio web demo | [omnivoice/cli/demo.py](omnivoice/cli/demo.py) |
+| `omnivoice-demo` | Local voice studio | [omnivoice/cli/demo.py](omnivoice/cli/demo.py) |
 | `omnivoice-infer` | Single-item inference | [omnivoice/cli/infer.py](omnivoice/cli/infer.py) |
 | `omnivoice-infer-batch` | Batch inference across multiple GPUs | [omnivoice/cli/infer_batch.py](omnivoice/cli/infer_batch.py) |
 
 ### Demo
 
 ```bash
-omnivoice-demo --ip 0.0.0.0 --port 8001
+omnivoice-demo --ip 127.0.0.1 --port 8001
 ```
 
-Provides a web UI for voice cloning and voice design. See `omnivoice-demo --help` for all options.
+Open [OmniVoice](http://127.0.0.1:8001/) on the host and choose your account
+name and password (12–256 characters). Enter the single-use code from
+`~/.omnivoice/studio/setup-code.txt` on the host to complete setup and
+sign in. The studio stores a salted password hash in
+`~/.omnivoice/studio/account.json`. Sessions expire after 12 hours or when
+the server restarts.
+
+The studio listens on loopback by default. For remote access, use an SSH
+tunnel (for example, `ssh -N -L 8001:127.0.0.1:8001 user@host`), an HTTPS
+reverse proxy on the host, or an encrypted VPN that protects the entire
+connection.
+For a VPN, bind `--ip` to the VPN address and restrict access to that interface.
+Never expose the HTTP listener directly to an untrusted network.
+
+By default, login attempts are limited by the connecting IP. Behind an HTTPS
+reverse proxy, use `--trusted-proxy <proxy-IP>` only if that address belongs
+exclusively to the proxy. Restrict direct access to the backend and configure
+the proxy to overwrite `X-Forwarded-For` and `X-Forwarded-Proto` with the
+client IP and scheme. This keeps login limits separate and marks HTTPS
+session cookies as secure. With `--share`, use the public HTTPS link.
+Connections through the tunnel share one login limit and require secure cookies.
+
+If you used a generated password or `OMNIVOICE_PASSWORD`, create an account
+once after upgrading. Existing accounts, voices and recordings remain available.
+
+- **语音库** — Under **添加声音**, record a sample or choose audio or video.
+  Drag the waveform handles or enter start and end times to select 1–60 seconds.
+  Use **完整音频 → 设为起点** to locate speech, then **试听选区** to check it.
+  Only the selected clip is saved. Leave the transcript blank to use Whisper.
+  Install FFmpeg with the `fd` input protocol or both `cache` and `pipe` for
+  seekable media. When local decoding is unavailable or the
+  file exceeds 192 MiB, **上传到工作台提取音频** sends the source to the studio
+  for temporary extraction (up to 1 GiB and one hour of audio).
+- **配音工作台** — Choose a saved voice, a temporary sample or voice design.
+  Enter text or preview an SRT/WebVTT file. Subtitle mode renders each cue
+  inside its original time window, preserves gaps, mixes overlaps and ends
+  at the last end time. Short windows can affect intelligibility.
+  Under **更多设置 → 每批字幕上限**, automatic mode groups up to 8 cues of
+  similar duration. You can also choose 1, 2, 4, 8 or 16. Long cues use
+  smaller batches. Failed batches retry with a lower limit.
+  To resume an interrupted job, submit the same file, voice and settings
+  again. You may change the batch limit. Only the last unfinished subtitle
+  job keeps its completed audio clips in `~/.omnivoice/studio/.subtitle-work/`.
+  Completing the job or starting a different subtitle job clears those clips.
+- **历史记录** — Play or download WAV files. Voices and completed recordings
+  are stored separately under `~/.omnivoice/studio/`. Removing a voice keeps
+  existing recordings. Media links require an active session.
+
+The studio serves its own authenticated routes. The Python `build_demo`
+helper remains available for embedded Gradio interfaces. See
+`omnivoice-demo --help` for launch options.
 
 ### Single Inference
 
