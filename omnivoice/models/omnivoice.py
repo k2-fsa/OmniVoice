@@ -206,6 +206,7 @@ class GenerationTask:
     ref_audio_tokens: List[Optional[torch.Tensor]]
     ref_rms: List[Optional[float]]
     speed: Optional[List[float]] = None
+    fixed_duration: Optional[List[bool]] = None
 
     def get_indices(self, config: OmniVoiceGenerationConfig, frame_rate: int):
         threshold = int(config.audio_chunk_threshold * frame_rate)
@@ -226,6 +227,9 @@ class GenerationTask:
             ref_audio_tokens=[self.ref_audio_tokens[i] for i in indices],
             ref_rms=[self.ref_rms[i] for i in indices],
             speed=[self.speed[i] for i in indices] if self.speed else None,
+            fixed_duration=[self.fixed_duration[i] for i in indices]
+            if self.fixed_duration
+            else None,
         )
 
 
@@ -928,20 +932,47 @@ class OmniVoice(PreTrainedModel):
         """
         # Chunk each item's text
         all_chunks = []
+        chunk_lens = []
         for i in range(task.batch_size):
+            if not task.texts[i].strip():
+                raise ValueError("Chunked generation requires non-empty text.")
             avg_tokens_per_char = task.target_lens[i] / len(task.texts[i])
             text_chunk_len = int(
                 gen_config.audio_chunk_duration
                 * self.audio_tokenizer.config.frame_rate
                 / avg_tokens_per_char
             )
-            chunks = chunk_text_punctuation(
-                text=task.texts[i],
-                chunk_len=text_chunk_len,
-                min_chunk_len=3,
-            )
+            fixed_duration = task.fixed_duration and task.fixed_duration[i]
+            while True:
+                chunks = chunk_text_punctuation(
+                    text=task.texts[i],
+                    chunk_len=text_chunk_len,
+                    min_chunk_len=3,
+                )
+                if not fixed_duration or len(chunks) <= task.target_lens[i]:
+                    break
+                # Each chunk needs a frame. For very small chunk settings,
+                # group more text together until the fixed duration fits.
+                text_chunk_len = max(3, 2 * text_chunk_len)
             logger.debug(f"Item {i} chunked into {len(chunks)} pieces: {chunks}")
             all_chunks.append(chunks)
+
+            # Chunk 0 already reflects the requested speed. Use it only for
+            # voice conditioning and keep the original reference for timing.
+            ref = task.ref_audio_tokens[i]
+            ref_len = ref.size(-1) if ref is not None else None
+            lengths = [
+                self._estimate_target_tokens(
+                    chunk,
+                    task.ref_texts[i],
+                    ref_len,
+                    speed=task.speed[i] if task.speed else 1.0,
+                )
+                for chunk in chunks
+            ]
+            if fixed_duration:
+                lengths = _fit_chunk_lengths(lengths, task.target_lens[i])
+            chunk_lens.append(lengths)
 
         has_ref = [t is not None for t in task.ref_audio_tokens]
         assert all(has_ref) or not any(has_ref), (
@@ -954,21 +985,11 @@ class OmniVoice(PreTrainedModel):
         # chunk_results[item_idx] = list of generated token tensors per chunk
         chunk_results = [[] for _ in range(task.batch_size)]
 
-        def _run_batch(indices, texts, ref_audios, ref_texts):
-            speed_list = task.speed
-            target_lens = [
-                self._estimate_target_tokens(
-                    texts[j],
-                    ref_texts[j],
-                    ref_audios[j].size(-1) if ref_audios[j] is not None else None,
-                    speed=speed_list[i] if speed_list else 1.0,
-                )
-                for j, i in enumerate(indices)
-            ]
+        def _run_batch(indices, ci, ref_audios, ref_texts):
             sub_task = GenerationTask(
                 batch_size=len(indices),
-                texts=texts,
-                target_lens=target_lens,
+                texts=[all_chunks[i][ci] for i in indices],
+                target_lens=[chunk_lens[i][ci] for i in indices],
                 langs=[task.langs[i] for i in indices],
                 instructs=[task.instructs[i] for i in indices],
                 ref_texts=ref_texts,
@@ -991,7 +1012,7 @@ class OmniVoice(PreTrainedModel):
                     continue
                 _run_batch(
                     indices,
-                    texts=[all_chunks[i][ci] for i in indices],
+                    ci=ci,
                     ref_audios=[task.ref_audio_tokens[i] for i in indices],
                     ref_texts=[task.ref_texts[i] for i in indices],
                 )
@@ -1001,7 +1022,7 @@ class OmniVoice(PreTrainedModel):
             indices_0 = [i for i in range(task.batch_size) if len(all_chunks[i]) > 0]
             _run_batch(
                 indices_0,
-                texts=[all_chunks[i][0] for i in indices_0],
+                ci=0,
                 ref_audios=[None] * len(indices_0),
                 ref_texts=[None] * len(indices_0),
             )
@@ -1014,7 +1035,7 @@ class OmniVoice(PreTrainedModel):
                     continue
                 _run_batch(
                     indices,
-                    texts=[all_chunks[i][ci] for i in indices],
+                    ci=ci,
                     ref_audios=[first_chunk_map[i] for i in indices],
                     ref_texts=[all_chunks[i][0] for i in indices],
                 )
@@ -1164,6 +1185,7 @@ class OmniVoice(PreTrainedModel):
             ref_audio_tokens=ref_audio_tokens_list,
             ref_rms=ref_rms_list,
             speed=speed_list,
+            fixed_duration=[d is not None for d in durations] if durations else None,
         )
 
     def _estimate_target_tokens(self, text, ref_text, num_ref_audio_tokens, speed=1.0):
@@ -1455,6 +1477,27 @@ class OmniVoice(PreTrainedModel):
 # ---------------------------------------------------------------------------
 # Standalone helpers
 # ---------------------------------------------------------------------------
+
+
+def _fit_chunk_lengths(lengths: List[int], target: int) -> List[int]:
+    """Fit estimated chunk lengths to a fixed duration, keeping each chunk nonempty."""
+    if target < len(lengths):
+        raise ValueError(
+            f"Fixed duration of {target} frames is too short for {len(lengths)} "
+            "text chunks. Each chunk needs at least one frame."
+        )
+    total = sum(lengths)
+    cumulative = used = 0
+    fitted = []
+    for i, length in enumerate(lengths):
+        # Round cumulative boundaries so rounding errors don't add up.
+        cumulative += length
+        end = round(target * cumulative / total)
+        remaining_chunks = len(lengths) - i - 1
+        end = max(used + 1, min(end, target - remaining_chunks))
+        fitted.append(end - used)
+        used = end
+    return fitted
 
 
 def _get_packed_mask(document_ids):
