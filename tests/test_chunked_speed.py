@@ -1,0 +1,64 @@
+"""Exercise chunk scheduling and prompt reuse without loading model weights."""
+
+from types import SimpleNamespace
+
+import torch
+
+from omnivoice import OmniVoice, VoiceClonePrompt
+
+
+SENTENCE = "The sun had almost set."
+
+
+class _TimingModel(OmniVoice):
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.audio_tokenizer = SimpleNamespace(config=SimpleNamespace(frame_rate=25))
+        self.text_tokenizer = object()
+        self.duration_estimator = SimpleNamespace(estimate_duration=self._estimate)
+        self.batches = []
+
+    @staticmethod
+    def _estimate(text, ref_text, ref_duration):
+        # Each sentence takes 100 frames, or inherits the supplied prompt's pace.
+        frames = ref_duration if ref_text == SENTENCE else 100
+        return text.count(SENTENCE) * frames
+
+    def _generate_iterative(self, task, gen_config):
+        self.batches.append(task)
+        return [torch.empty(1, n) for n in task.target_lens]
+
+    def _decode_and_post_process(self, tokens, rms, gen_config):
+        return tokens
+
+
+def test_chunked_speed_and_duration_without_reference():
+    model = _TimingModel()
+    fast, short, fixed = model.generate(
+        text=[SENTENCE * 2, SENTENCE, SENTENCE * 3],
+        speed=[2.0, 4.0, 0.5],
+        duration=[None, None, 18.0],
+        audio_chunk_threshold=2.0,
+        audio_chunk_duration=2.0,
+    )
+
+    assert short.size(-1) == 25
+    assert [chunk.size(-1) for chunk in fast] == [50, 50]
+    # The 18-second override takes precedence over 0.5x speed.
+    assert [chunk.size(-1) for chunk in fixed] == [150, 150, 150]
+    # Later chunks still use the first chunk of their own item for conditioning.
+    assert model.batches[-2].ref_audio_tokens[0] is fast[0]
+    assert model.batches[-1].ref_audio_tokens[0] is fixed[0]
+
+
+def test_chunked_speed_with_reference():
+    model = _TimingModel()
+    prompt = VoiceClonePrompt(torch.empty(1, 120), SENTENCE, 0.1)
+    (chunks,) = model.generate(
+        text=SENTENCE * 2,
+        voice_clone_prompt=prompt,
+        speed=2.0,
+        audio_chunk_threshold=2.0,
+        audio_chunk_duration=2.0,
+    )
+    assert [chunk.size(-1) for chunk in chunks] == [60, 60]

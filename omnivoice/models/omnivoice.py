@@ -954,13 +954,20 @@ class OmniVoice(PreTrainedModel):
         # chunk_results[item_idx] = list of generated token tensors per chunk
         chunk_results = [[] for _ in range(task.batch_size)]
 
+        # Estimate every chunk against the original prompt. A generated first
+        # chunk already reflects the speed (including a duration override), so
+        # using it for timing as well as conditioning would apply speed twice.
+        ref_lens = [
+            t.size(-1) if t is not None else None for t in task.ref_audio_tokens
+        ]
+
         def _run_batch(indices, texts, ref_audios, ref_texts):
             speed_list = task.speed
             target_lens = [
                 self._estimate_target_tokens(
                     texts[j],
-                    ref_texts[j],
-                    ref_audios[j].size(-1) if ref_audios[j] is not None else None,
+                    task.ref_texts[i],
+                    ref_lens[i],
                     speed=speed_list[i] if speed_list else 1.0,
                 )
                 for j, i in enumerate(indices)
