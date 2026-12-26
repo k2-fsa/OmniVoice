@@ -87,17 +87,22 @@ def test_fixed_duration_with_a_short_final_chunk():
     assert 0 < tail < first
 
 
-@pytest.mark.parametrize(
-    "text, message",
-    [("", "non-empty text"), ("  ", "non-empty text"), ("Hi!Hi!Hi!", "2 frames")],
-)
-def test_invalid_chunked_inputs_fail_before_sampling(text, message):
+def test_tight_frame_budget_keeps_both_items_in_batch():
     model = _TimingModel()
-    with pytest.raises(ValueError, match=message):
-        model.generate(
-            text=text,
-            duration=0.08,
-            audio_chunk_threshold=0.04,
-            audio_chunk_duration=0.04,
-        )
+    normal, tight = model.generate(
+        text=[SENTENCE, "Hi!Hi!Hi!"],
+        duration=[1.0, 0.08],
+        audio_chunk_threshold=0.04,
+        audio_chunk_duration=0.04,
+    )
+    assert sum(t.size(-1) for t in normal) == 25
+    assert sum(t.size(-1) for t in tight) == 2
+    assert "".join(batch.texts[-1] for batch in model.batches) == "Hi!Hi!Hi!"
+
+
+@pytest.mark.parametrize("text", ["", "  "])
+def test_blank_chunked_input_fails_before_sampling(text):
+    model = _TimingModel()
+    with pytest.raises(ValueError, match="non-empty text"):
+        model.generate(text=text, duration=40.0)
     assert not model.batches

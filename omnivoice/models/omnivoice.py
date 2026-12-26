@@ -942,11 +942,18 @@ class OmniVoice(PreTrainedModel):
                 * self.audio_tokenizer.config.frame_rate
                 / avg_tokens_per_char
             )
-            chunks = chunk_text_punctuation(
-                text=task.texts[i],
-                chunk_len=text_chunk_len,
-                min_chunk_len=3,
-            )
+            fixed_duration = task.fixed_duration and task.fixed_duration[i]
+            while True:
+                chunks = chunk_text_punctuation(
+                    text=task.texts[i],
+                    chunk_len=text_chunk_len,
+                    min_chunk_len=3,
+                )
+                if not fixed_duration or len(chunks) <= task.target_lens[i]:
+                    break
+                # Each chunk needs a frame. For very small chunk settings,
+                # group more text together until the fixed duration fits.
+                text_chunk_len = max(3, 2 * text_chunk_len)
             logger.debug(f"Item {i} chunked into {len(chunks)} pieces: {chunks}")
             all_chunks.append(chunks)
 
@@ -963,7 +970,7 @@ class OmniVoice(PreTrainedModel):
                 )
                 for chunk in chunks
             ]
-            if task.fixed_duration and task.fixed_duration[i]:
+            if fixed_duration:
                 lengths = _fit_chunk_lengths(lengths, task.target_lens[i])
             chunk_lens.append(lengths)
 
