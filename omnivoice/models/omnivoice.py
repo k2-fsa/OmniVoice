@@ -934,6 +934,8 @@ class OmniVoice(PreTrainedModel):
         all_chunks = []
         chunk_lens = []
         for i in range(task.batch_size):
+            if not task.texts[i].strip():
+                raise ValueError("Chunked generation requires non-empty text.")
             avg_tokens_per_char = task.target_lens[i] / len(task.texts[i])
             text_chunk_len = int(
                 gen_config.audio_chunk_duration
@@ -1472,6 +1474,11 @@ class OmniVoice(PreTrainedModel):
 
 def _fit_chunk_lengths(lengths: List[int], target: int) -> List[int]:
     """Fit estimated chunk lengths to a fixed duration, keeping each chunk nonempty."""
+    if target < len(lengths):
+        raise ValueError(
+            f"Fixed duration of {target} frames is too short for {len(lengths)} "
+            "text chunks. Each chunk needs at least one frame."
+        )
     total = sum(lengths)
     cumulative = used = 0
     fitted = []

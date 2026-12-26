@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from omnivoice import OmniVoice, VoiceClonePrompt
@@ -84,3 +85,19 @@ def test_fixed_duration_with_a_short_final_chunk():
     assert first + second + tail == 8 * 25
     assert abs(first - second) <= 1
     assert 0 < tail < first
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [("", "non-empty text"), ("  ", "non-empty text"), ("Hi!Hi!Hi!", "2 frames")],
+)
+def test_invalid_chunked_inputs_fail_before_sampling(text, message):
+    model = _TimingModel()
+    with pytest.raises(ValueError, match=message):
+        model.generate(
+            text=text,
+            duration=0.08,
+            audio_chunk_threshold=0.04,
+            audio_chunk_duration=0.04,
+        )
+    assert not model.batches
