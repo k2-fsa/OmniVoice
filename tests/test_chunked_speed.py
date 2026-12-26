@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from omnivoice import OmniVoice, VoiceClonePrompt
+from omnivoice.utils.duration import RuleDurationEstimator
 
 
 SENTENCE = "The sun had almost set."
@@ -62,3 +63,24 @@ def test_chunked_speed_with_reference():
         audio_chunk_duration=2.0,
     )
     assert [chunk.size(-1) for chunk in chunks] == [60, 60]
+
+
+def test_fixed_duration_with_a_short_final_chunk():
+    model = _TimingModel()
+    model.duration_estimator = RuleDurationEstimator()
+    sentence = "The sun had almost set when we finally reached the old stone bridge."
+    text = sentence * 2 + " Hi!"
+    estimated, short, fixed = model.generate(
+        text=[text, "Hi!", text],
+        duration=[None, None, 8.0],
+        audio_chunk_threshold=6.0,
+        audio_chunk_duration=4.0,
+    )
+
+    # The estimator boosts short chunks. Only an explicit duration should
+    # redistribute the available frames to compensate for that boost.
+    assert estimated[-1].size(-1) == short.size(-1)
+    first, second, tail = [chunk.size(-1) for chunk in fixed]
+    assert first + second + tail == 8 * 25
+    assert abs(first - second) <= 1
+    assert 0 < tail < first
