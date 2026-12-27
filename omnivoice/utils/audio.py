@@ -298,6 +298,15 @@ def trim_long_audio(
     return audiosegment_to_numpy(trimmed)
 
 
+def _apply_fade(samples: np.ndarray, weights: np.ndarray, dtype: np.dtype) -> None:
+    # The final buffer may be wider than the input at this boundary. Preserve
+    # the original in-place rounding, copying only the ramp when needed.
+    ramp = samples.astype(dtype, copy=False)
+    ramp *= weights
+    if ramp is not samples:
+        samples[...] = ramp
+
+
 def cross_fade_chunks(
     chunks: list[np.ndarray],
     sample_rate: int,
@@ -319,25 +328,29 @@ def cross_fade_chunks(
     total_n = int(silence_duration * sample_rate)
     fade_n = total_n // 3
     silence_n = fade_n
-    merged = chunks[0].copy()
-
+    silence = np.zeros((chunks[0].shape[0], silence_n), dtype=np.float32)
+    parts = [chunks[0]]
     for chunk in chunks[1:]:
-        parts = [merged]
+        parts.extend((silence, chunk))
+    merged = np.concatenate(parts, axis=-1)
 
-        fout_n = min(fade_n, merged.shape[-1])
+    # Fade in the output buffer so each boundary uses the same prefix length
+    # as incremental concatenation, even when a chunk is shorter than the fade.
+    offset = chunks[0].shape[-1]
+    prefix_dtype = chunks[0].dtype
+    for chunk in chunks[1:]:
+        fout_n = min(fade_n, offset)
         if fout_n > 0:
             w_out = np.linspace(1, 0, fout_n, dtype=np.float32)[np.newaxis, :]
-            parts[-1][..., -fout_n:] *= w_out
+            _apply_fade(merged[..., offset - fout_n : offset], w_out, prefix_dtype)
 
-        parts.append(np.zeros((chunks[0].shape[0], silence_n), dtype=np.float32))
-
-        fade_in = chunk.copy()
-        fin_n = min(fade_n, fade_in.shape[-1])
+        offset += silence_n
+        fin_n = min(fade_n, chunk.shape[-1])
         if fin_n > 0:
             w_in = np.linspace(0, 1, fin_n, dtype=np.float32)[np.newaxis, :]
-            fade_in[..., :fin_n] *= w_in
+            _apply_fade(merged[..., offset : offset + fin_n], w_in, chunk.dtype)
 
-        parts.append(fade_in)
-        merged = np.concatenate(parts, axis=-1)
+        offset += chunk.shape[-1]
+        prefix_dtype = np.result_type(prefix_dtype, silence.dtype, chunk.dtype)
 
     return merged
