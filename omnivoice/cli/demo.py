@@ -24,17 +24,21 @@ Usage:
 """
 
 import argparse
+import inspect
 import logging
-from typing import Any, Dict
+import os
+import re
+import time
+from collections import OrderedDict
+from typing import Any, Dict, Optional
 
 import gradio as gr
 import numpy as np
 import torch
 
-from omnivoice import OmniVoice, OmniVoiceGenerationConfig
+from omnivoice import OmniVoice, OmniVoiceGenerationConfig, VoiceClonePrompt
 from omnivoice.utils.common import get_best_device
 from omnivoice.utils.lang_map import LANG_NAMES, lang_display_name
-
 
 # ---------------------------------------------------------------------------
 # Language list — all 600+ supported languages
@@ -141,7 +145,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="ASR model path or HuggingFace repo id"
         " (default: openai/whisper-large-v3-turbo).",
     )
+    parser.add_argument(
+        "--asr-device",
+        default=None,
+        help="Device for Whisper ASR (defaults to cpu on <=6 GB GPUs to avoid VRAM overflow).",
+    )
+    parser.add_argument(
+        "--low-vram",
+        action="store_true",
+        default=None,
+        help="Keep idle weights (embed_tokens & audio encoder) on CPU. Auto-enabled on <=6 GB GPUs.",
+    )
+    parser.add_argument(
+        "--presets-dir",
+        default=os.path.join(os.getcwd(), "presets"),
+        help="Directory for saving and loading reusable .pt voice presets.",
+    )
     return parser
+
+
+def _sanitize_preset_name(name: str) -> str:
+    stem = os.path.splitext(name.strip())[0]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+    return cleaned or f"voice_{int(time.time())}"
+
+
+def _list_saved_presets(presets_dir: str) -> list[str]:
+    if not presets_dir or not os.path.isdir(presets_dir):
+        return []
+    files = [
+        f
+        for f in os.listdir(presets_dir)
+        if f.lower().endswith(".pt") and os.path.isfile(os.path.join(presets_dir, f))
+    ]
+    return sorted(files, key=str.lower)
+
+
+def _describe_preset(prompt: VoiceClonePrompt, label: str, frame_rate: float) -> str:
+    tokens = prompt.ref_audio_tokens
+    dur_s = tokens.shape[-1] / frame_rate if frame_rate else 0.0
+    txt = (prompt.ref_text or "").strip()
+    if len(txt) > 90:
+        txt = txt[:87] + "..."
+    return f"Loaded preset '{label}' ({dur_s:.1f}s, shape={tuple(tokens.shape)}) | Ref text: {txt or '(none)'}"
+
+
+_DEMO_THEME = gr.themes.Soft(
+    font=["Inter", "Arial", "sans-serif"],
+)
+_DEMO_CSS = """
+.gradio-container {max-width: 100% !important; font-size: 16px !important;}
+.gradio-container h1 {font-size: 1.5em !important;}
+.gradio-container .prose {font-size: 1.1em !important;}
+.compact-audio audio {height: 60px !important;}
+.compact-audio .waveform {min-height: 80px !important;}
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -153,8 +211,49 @@ def build_demo(
     model: OmniVoice,
     checkpoint: str,
     generate_fn=None,
+    presets_dir: str | None = None,
 ) -> gr.Blocks:
     sampling_rate = model.sampling_rate
+    frame_rate = getattr(
+        getattr(model.audio_tokenizer, "config", None), "frame_rate", 25.0
+    )
+    presets_dir = os.path.abspath(presets_dir or os.path.join(os.getcwd(), "presets"))
+    os.makedirs(presets_dir, exist_ok=True)
+
+    # LRU cache for VoiceClonePrompt so repeated Generate clicks with the same
+    # reference audio don't re-run silence removal, ASR, and HuBERT encoding.
+    _prompt_cache: OrderedDict[tuple, Any] = OrderedDict()
+    _PROMPT_CACHE_MAX = 16
+
+    def _get_cached_prompt(ref_audio, ref_text, preprocess_prompt):
+        clean_ref_text = ref_text.strip() or None if isinstance(ref_text, str) else None
+        stat_sig = None
+        if isinstance(ref_audio, str) and os.path.exists(ref_audio):
+            st = os.stat(ref_audio)
+            stat_sig = (ref_audio, st.st_mtime_ns, st.st_size)
+        key = (stat_sig, clean_ref_text, bool(preprocess_prompt))
+        if stat_sig is not None and key in _prompt_cache:
+            _prompt_cache.move_to_end(key)
+            return _prompt_cache[key]
+        prompt = model.create_voice_clone_prompt(
+            ref_audio=ref_audio,
+            ref_text=clean_ref_text,
+            preprocess_prompt=bool(preprocess_prompt),
+        )
+        if stat_sig is not None:
+            _prompt_cache[key] = prompt
+            if len(_prompt_cache) > _PROMPT_CACHE_MAX:
+                _prompt_cache.popitem(last=False)
+        return prompt
+
+    def _resolve_preset_path(preset_file, saved_preset_name) -> str | None:
+        if preset_file:
+            return preset_file
+        if saved_preset_name and saved_preset_name != "None":
+            p = os.path.join(presets_dir, saved_preset_name)
+            if os.path.isfile(p):
+                return p
+        return None
 
     # -- shared generation core --
     def _gen_core(
@@ -171,6 +270,8 @@ def build_demo(
         postprocess_output,
         mode,
         ref_text=None,
+        preset_file=None,
+        saved_preset_name=None,
     ):
         if not text or not text.strip():
             return None, "Please enter the text to synthesize."
@@ -185,7 +286,7 @@ def build_demo(
 
         lang = language if (language and language != "Auto") else None
 
-        kw: Dict[str, Any] = dict(
+        kw: dict[str, Any] = dict(
             text=text.strip(), language=lang, generation_config=gen_config
         )
 
@@ -194,13 +295,38 @@ def build_demo(
         if duration is not None and float(duration) > 0:
             kw["duration"] = float(duration)
 
+        t0 = time.perf_counter()
+        preset_used = None
         if mode == "clone":
-            if not ref_audio:
-                return None, "Please upload a reference audio."
-            kw["voice_clone_prompt"] = model.create_voice_clone_prompt(
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-            )
+            preset_path = _resolve_preset_path(preset_file, saved_preset_name)
+            if preset_path:
+                try:
+                    kw["voice_clone_prompt"] = VoiceClonePrompt.load(
+                        preset_path, map_location="cpu"
+                    )
+                    preset_used = os.path.basename(preset_path)
+                except Exception as e:
+                    return (
+                        None,
+                        f"Error loading preset '{os.path.basename(preset_path)}': {type(e).__name__}: {e}",
+                    )
+            else:
+                if not ref_audio:
+                    return (
+                        None,
+                        "Please drop a .pt voice preset, pick a saved preset, or upload a reference audio.",
+                    )
+                try:
+                    kw["voice_clone_prompt"] = _get_cached_prompt(
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                        preprocess_prompt=preprocess_prompt,
+                    )
+                except Exception as e:
+                    return (
+                        None,
+                        f"Error preparing voice prompt: {type(e).__name__}: {e}",
+                    )
 
         if instruct and instruct.strip():
             kw["instruct"] = instruct.strip()
@@ -210,8 +336,15 @@ def build_demo(
         except Exception as e:
             return None, f"Error: {type(e).__name__}: {e}"
 
-        waveform = (audio[0] * 32767).astype(np.int16)
-        return (sampling_rate, waveform), "Done."
+        elapsed = time.perf_counter() - t0
+        audio_sec = len(audio[0]) / sampling_rate
+        rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
+        waveform = (np.clip(audio[0], -1.0, 1.0) * 32767).astype(np.int16)
+        src_note = f" [preset: {preset_used}]" if preset_used else ""
+        return (
+            (sampling_rate, waveform),
+            f"Done in {elapsed:.2f}s ({audio_sec:.2f}s audio, RTF={rtf:.2f}){src_note}.",
+        )
 
     # Allow external wrappers (e.g. spaces.GPU for ZeroGPU Spaces)
     _gen = generate_fn if generate_fn is not None else _gen_core
@@ -219,16 +352,12 @@ def build_demo(
     # =====================================================================
     # UI
     # =====================================================================
-    theme = gr.themes.Soft(
-        font=["Inter", "Arial", "sans-serif"],
-    )
-    css = """
-    .gradio-container {max-width: 100% !important; font-size: 16px !important;}
-    .gradio-container h1 {font-size: 1.5em !important;}
-    .gradio-container .prose {font-size: 1.1em !important;}
-    .compact-audio audio {height: 60px !important;}
-    .compact-audio .waveform {min-height: 80px !important;}
-    """
+    blocks_kwargs: dict[str, Any] = {"title": "OmniVoice Demo"}
+    blocks_sig = inspect.signature(gr.Blocks.__init__).parameters
+    if "theme" in blocks_sig:
+        blocks_kwargs["theme"] = _DEMO_THEME
+    if "css" in blocks_sig:
+        blocks_kwargs["css"] = _DEMO_CSS
 
     # Reusable: language dropdown component
     def _lang_dropdown(label="Language (optional) / 语种 (可选)", value="Auto"):
@@ -293,15 +422,15 @@ def build_demo(
             )
         return ns, gs, dn, sp, du, pp, po
 
-    with gr.Blocks(theme=theme, css=css, title="OmniVoice Demo") as demo:
+    with gr.Blocks(**blocks_kwargs) as demo:
         gr.Markdown(
             """
 # OmniVoice Demo
 
 State-of-the-art text-to-speech model for **600+ languages**, supporting:
 
-- **Voice Clone** — Clone any voice from a reference audio
-- **Voice Design** — Create custom voices with speaker attributes
+- **Voice Clone** — Clone any voice from reference audio or reuse exported **`.pt` voice presets** (instant load, no re-uploading audio)
+- **Voice Design** — Create custom voices with speaker attributes and export them as **`.pt` voice presets**
 
 Built with [OmniVoice](https://github.com/k2-fsa/OmniVoice)
 by Xiaomi AI Lab Next-gen Kaldi team.
@@ -320,14 +449,38 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                             lines=4,
                             placeholder="Enter the text you want to synthesize...",
                         )
+                        with gr.Group():
+                            gr.Markdown(
+                                "**Voice Preset (`.pt`)** — Drop a `.pt` preset or pick a saved one to skip uploading reference audio"
+                            )
+                            with gr.Row():
+                                vc_saved_preset = gr.Dropdown(
+                                    label="Saved Presets Library",
+                                    choices=["None"] + _list_saved_presets(presets_dir),
+                                    value="None",
+                                    interactive=True,
+                                    scale=4,
+                                )
+                                vc_refresh_presets = gr.Button("Refresh", scale=1)
+                            vc_preset_file = gr.File(
+                                label="Drop / Upload Voice Preset (.pt)",
+                                file_types=[".pt"],
+                                type="filepath",
+                            )
+                            vc_preset_info = gr.Textbox(
+                                label="Active Preset Info",
+                                value="No preset loaded (using Reference Audio below).",
+                                interactive=False,
+                                lines=1,
+                            )
                         vc_ref_audio = gr.Audio(
-                            label="Reference Audio / 参考音频",
+                            label="Reference Audio (used when no .pt preset is active) / 参考音频",
                             type="filepath",
                             elem_classes="compact-audio",
                         )
                         gr.Markdown(
                             "<span style='font-size:0.85em;color:#888;'>"
-                            "Recommended: 3–10 seconds audio. "
+                            "Recommended: 3–10 seconds audio. Export it as a .pt preset below so you never have to re-upload or re-encode it."
                             "</span>"
                         )
                         vc_ref_text = gr.Textbox(
@@ -355,9 +508,110 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                             type="numpy",
                         )
                         vc_status = gr.Textbox(label="Status / 状态", lines=2)
+                        with gr.Group():
+                            gr.Markdown(
+                                f"**Export Current Voice as `.pt` Preset** *(saved to `{presets_dir}`)*"
+                            )
+                            with gr.Row():
+                                vc_export_name = gr.Textbox(
+                                    label="Preset Name (optional)",
+                                    placeholder="e.g. ansari_malayalam",
+                                    scale=3,
+                                )
+                                vc_export_btn = gr.Button(
+                                    "Export .pt Preset", variant="secondary", scale=2
+                                )
+                            vc_exported_file = gr.File(
+                                label="Download Exported .pt Preset",
+                                interactive=False,
+                            )
+
+                def _inspect_preset(preset_file, saved_name):
+                    path = _resolve_preset_path(preset_file, saved_name)
+                    if not path:
+                        return "No preset loaded (using Reference Audio below)."
+                    try:
+                        p = VoiceClonePrompt.load(path, map_location="cpu")
+                        return _describe_preset(p, os.path.basename(path), frame_rate)
+                    except Exception as e:
+                        return f"Invalid preset: {type(e).__name__}: {e}"
+
+                def _refresh_presets_fn(current_val):
+                    choices = ["None"] + _list_saved_presets(presets_dir)
+                    val = current_val if current_val in choices else "None"
+                    return gr.update(choices=choices, value=val)
+
+                def _export_clone_preset(ref_aud, ref_text, pp, preset_name):
+                    if not ref_aud:
+                        return (
+                            None,
+                            gr.update(),
+                            "Upload a Reference Audio first before exporting a .pt preset.",
+                        )
+                    try:
+                        prompt = _get_cached_prompt(
+                            ref_audio=ref_aud,
+                            ref_text=ref_text,
+                            preprocess_prompt=pp,
+                        )
+                        raw_name = (
+                            preset_name.strip()
+                            if preset_name and preset_name.strip()
+                            else os.path.basename(ref_aud)
+                        )
+                        fname = _sanitize_preset_name(raw_name) + ".pt"
+                        out_path = os.path.join(presets_dir, fname)
+                        prompt.save(out_path)
+                        choices = ["None"] + _list_saved_presets(presets_dir)
+                        size_kb = os.path.getsize(out_path) / 1024.0
+                        return (
+                            out_path,
+                            gr.update(choices=choices, value=fname),
+                            f"Exported preset '{fname}' ({size_kb:.1f} KB) to {out_path}. Ready to reuse!",
+                        )
+                    except Exception as e:
+                        return (
+                            None,
+                            gr.update(),
+                            f"Export failed: {type(e).__name__}: {e}",
+                        )
+
+                vc_preset_file.change(
+                    _inspect_preset,
+                    inputs=[vc_preset_file, vc_saved_preset],
+                    outputs=[vc_preset_info],
+                )
+                vc_saved_preset.change(
+                    _inspect_preset,
+                    inputs=[vc_preset_file, vc_saved_preset],
+                    outputs=[vc_preset_info],
+                )
+                vc_refresh_presets.click(
+                    _refresh_presets_fn,
+                    inputs=[vc_saved_preset],
+                    outputs=[vc_saved_preset],
+                )
+                vc_export_btn.click(
+                    _export_clone_preset,
+                    inputs=[vc_ref_audio, vc_ref_text, vc_pp, vc_export_name],
+                    outputs=[vc_exported_file, vc_saved_preset, vc_status],
+                )
 
                 def _clone_fn(
-                    text, lang, ref_aud, ref_text, instruct, ns, gs, dn, sp, du, pp, po
+                    text,
+                    lang,
+                    ref_aud,
+                    ref_text,
+                    preset_file,
+                    saved_preset,
+                    instruct,
+                    ns,
+                    gs,
+                    dn,
+                    sp,
+                    du,
+                    pp,
+                    po,
                 ):
                     return _gen(
                         text,
@@ -372,7 +626,11 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         pp,
                         po,
                         mode="clone",
-                        ref_text=ref_text or None,
+                        ref_text=(ref_text.strip() or None)
+                        if isinstance(ref_text, str)
+                        else None,
+                        preset_file=preset_file,
+                        saved_preset_name=saved_preset,
                     )
 
                 vc_btn.click(
@@ -382,6 +640,8 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         vc_lang,
                         vc_ref_audio,
                         vc_ref_text,
+                        vc_preset_file,
+                        vc_saved_preset,
                         vc_instruct,
                         vc_ns,
                         vc_gs,
@@ -435,6 +695,70 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                             type="numpy",
                         )
                         vd_status = gr.Textbox(label="Status / 状态", lines=2)
+                        with gr.Group():
+                            gr.Markdown(
+                                "**Save Designed Voice as `.pt` Preset** *(reuse this exact voice in Voice Clone)*"
+                            )
+                            with gr.Row():
+                                vd_export_name = gr.Textbox(
+                                    label="Preset Name (optional)",
+                                    placeholder="e.g. british_narrator",
+                                    scale=3,
+                                )
+                                vd_export_btn = gr.Button(
+                                    "Export .pt Preset", variant="secondary", scale=2
+                                )
+                            vd_exported_file = gr.File(
+                                label="Download Exported .pt Preset",
+                                interactive=False,
+                            )
+
+                def _export_design_preset(gen_audio, text, pp, preset_name):
+                    if not gen_audio or gen_audio[1] is None:
+                        return (
+                            None,
+                            gr.update(),
+                            "Generate a voice first before exporting it as a .pt preset.",
+                        )
+                    try:
+                        sr, wav = gen_audio
+                        wav_f = wav.astype(np.float32)
+                        if np.issubdtype(wav.dtype, np.integer):
+                            wav_f = wav_f / float(np.iinfo(wav.dtype).max)
+                        prompt = model.create_voice_clone_prompt(
+                            ref_audio=(torch.from_numpy(wav_f), int(sr)),
+                            ref_text=(text.strip() or None)
+                            if isinstance(text, str)
+                            else None,
+                            preprocess_prompt=bool(pp),
+                        )
+                        raw_name = (
+                            preset_name.strip()
+                            if preset_name and preset_name.strip()
+                            else f"designed_{int(time.time())}"
+                        )
+                        fname = _sanitize_preset_name(raw_name) + ".pt"
+                        out_path = os.path.join(presets_dir, fname)
+                        prompt.save(out_path)
+                        choices = ["None"] + _list_saved_presets(presets_dir)
+                        size_kb = os.path.getsize(out_path) / 1024.0
+                        return (
+                            out_path,
+                            gr.update(choices=choices),
+                            f"Exported designed voice preset '{fname}' ({size_kb:.1f} KB) to {out_path}.",
+                        )
+                    except Exception as e:
+                        return (
+                            None,
+                            gr.update(),
+                            f"Export failed: {type(e).__name__}: {e}",
+                        )
+
+                vd_export_btn.click(
+                    _export_design_preset,
+                    inputs=[vd_audio, vd_text, vd_pp, vd_export_name],
+                    outputs=[vd_exported_file, vc_saved_preset, vd_status],
+                )
 
                 def _build_instruct(groups):
                     """Extract instruct text from UI dropdowns.
@@ -514,23 +838,53 @@ def main(argv=None) -> int:
         parser.print_help()
         return 0
     logging.info(f"Loading model from {checkpoint}, device={device} ...")
+    # On low-VRAM GPUs (<=6 GB), avoid squatting 1.6 GB VRAM permanently with
+    # Whisper ASR on startup: default ASR to CPU and load lazily on first use.
+    dev_obj = torch.device(device)
+    is_low_vram = (
+        OmniVoice._should_enable_low_vram(dev_obj)
+        if args.low_vram is None
+        else bool(args.low_vram)
+    )
+    asr_device = args.asr_device
+    load_asr_eager = not args.no_asr
+    if is_low_vram and asr_device is None:
+        asr_device = "cpu"
+        load_asr_eager = False
+        logging.info(
+            "Low-VRAM GPU detected: Whisper ASR will load lazily on CPU if ref_text is omitted."
+        )
+
     model = OmniVoice.from_pretrained(
         checkpoint,
         device_map=device,
         dtype=torch.float16,
-        load_asr=not args.no_asr,
+        low_vram=is_low_vram,
+        load_asr=load_asr_eager,
         asr_model_name=args.asr_model,
+        asr_device=asr_device,
     )
     print("Model loaded.")
 
-    demo = build_demo(model, checkpoint)
+    presets_dir = os.path.abspath(args.presets_dir)
+    os.makedirs(presets_dir, exist_ok=True)
+    demo = build_demo(model, checkpoint, presets_dir=presets_dir)
 
-    demo.queue().launch(
+    launch_kwargs: dict[str, Any] = dict(
         server_name=args.ip,
         server_port=args.port,
         share=args.share,
         root_path=args.root_path,
+        allowed_paths=[presets_dir],
     )
+    launch_sig = inspect.signature(demo.launch).parameters
+    blocks_sig = inspect.signature(gr.Blocks.__init__).parameters
+    if "theme" not in blocks_sig and "theme" in launch_sig:
+        launch_kwargs["theme"] = _DEMO_THEME
+    if "css" not in blocks_sig and "css" in launch_sig:
+        launch_kwargs["css"] = _DEMO_CSS
+
+    demo.queue().launch(**launch_kwargs)
     return 0
 
 
