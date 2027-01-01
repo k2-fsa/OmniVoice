@@ -147,14 +147,40 @@ def audiosegment_to_numpy(aseg: AudioSegment) -> np.ndarray:
     return data.reshape(-1, aseg.channels).T
 
 
+def _frame_rms_db(
+    audio: np.ndarray, sample_rate: int, frame_ms: int = 10
+) -> np.ndarray:
+    """Compute per-frame dBFS over mono/multi-channel float32 audio ``(C, T)``."""
+    step = max(1, int(sample_rate * frame_ms / 1000))
+    n_samples = audio.shape[-1]
+    if n_samples == 0:
+        return np.empty(0, dtype=np.float32)
+    n_frames = (n_samples + step - 1) // step
+    pad = n_frames * step - n_samples
+    if pad > 0:
+        arr = np.pad(audio, ((0, 0), (0, pad)), mode="constant")
+    else:
+        arr = audio
+    # Shape: (C, n_frames, step) -> mean power across channels & samples
+    frames = arr.reshape(audio.shape[0], n_frames, step)
+    rms = np.sqrt(np.mean(frames * frames, axis=(0, 2), dtype=np.float64))
+    with np.errstate(divide="ignore"):
+        db = 20.0 * np.log10(np.maximum(rms, 1e-12))
+    return db.astype(np.float32)
+
+
 def remove_silence(
     audio: np.ndarray,
     sampling_rate: int,
     mid_sil: int = 300,
     lead_sil: int = 100,
     trail_sil: int = 300,
+    silence_thresh: float = -50.0,
 ) -> np.ndarray:
     """Remove middle silences longer than *mid_sil* ms and trim edge silences.
+
+    Vectorized NumPy implementation matching pydub's dBFS silence semantics
+    without int16 round-trip quantization or pure-Python millisecond loops.
 
     Parameters:
         audio: numpy array with shape (C, T).
@@ -162,27 +188,69 @@ def remove_silence(
         mid_sil: middle-silence threshold in ms (0 to skip).
         lead_sil: kept leading silence in ms.
         trail_sil: kept trailing silence in ms.
+        silence_thresh: silence threshold in dBFS (default -50.0).
 
     Returns:
         Numpy array with shape (C, T').
     """
-    wave = numpy_to_audiosegment(audio, sampling_rate)
+    n_samples = audio.shape[-1]
+    if n_samples == 0:
+        return audio
 
-    if mid_sil > 0:
-        non_silent_segs = split_on_silence(
-            wave,
-            min_silence_len=mid_sil,
-            silence_thresh=-50,
-            keep_silence=mid_sil,
-            seek_step=10,
-        )
-        wave = AudioSegment.silent(duration=0)
-        for seg in non_silent_segs:
-            wave += seg
+    frame_ms = 10
+    step = max(1, int(sampling_rate * frame_ms / 1000))
+    db = _frame_rms_db(audio, sampling_rate, frame_ms=frame_ms)
+    nonsilent = db >= silence_thresh
+    if not np.any(nonsilent):
+        return audio[:, :0]
 
-    wave = remove_silence_edges(wave, lead_sil, trail_sil, -50)
+    # Trim leading & trailing silence first (keep lead_sil / trail_sil ms)
+    active_idx = np.flatnonzero(nonsilent)
+    lead_frames = max(0, int(lead_sil // frame_ms))
+    trail_frames = max(0, int(trail_sil // frame_ms))
+    f_start = max(0, int(active_idx[0]) - lead_frames)
+    f_end = min(len(nonsilent), int(active_idx[-1]) + 1 + trail_frames)
 
-    return audiosegment_to_numpy(wave)
+    if mid_sil <= 0:
+        return audio[:, f_start * step : min(n_samples, f_end * step)].copy()
+
+    # Find internal silent runs strictly longer than mid_sil and cap them to mid_sil
+    sub_ns = nonsilent[f_start:f_end]
+    min_sil_frames = max(1, int(mid_sil // frame_ms))
+
+    # Run-length encode silence runs inside [f_start, f_end)
+    padded = np.concatenate(([True], sub_ns, [True]))
+    changes = np.flatnonzero(padded[1:] != padded[:-1])
+    # Even indices in changes are silence starts, odd indices are silence ends
+    sil_starts = changes[0::2]
+    sil_ends = changes[1::2]
+
+    kept_slices = []
+    cur = 0
+    for s_start, s_end in zip(sil_starts, sil_ends):
+        run_len = s_end - s_start
+        # Only collapse interior silence runs that exceed mid_sil
+        if s_start > 0 and s_end < len(sub_ns) and run_len > min_sil_frames:
+            keep_left = min_sil_frames // 2
+            keep_right = min_sil_frames - keep_left
+            cut_start = s_start + keep_left
+            cut_end = s_end - keep_right
+            if cut_start > cur:
+                a0 = (f_start + cur) * step
+                a1 = min(n_samples, (f_start + cut_start) * step)
+                kept_slices.append(audio[:, a0:a1])
+            cur = cut_end
+
+    if cur < len(sub_ns):
+        a0 = (f_start + cur) * step
+        a1 = min(n_samples, f_end * step)
+        kept_slices.append(audio[:, a0:a1])
+
+    if not kept_slices:
+        return audio[:, :0]
+    if len(kept_slices) == 1:
+        return kept_slices[0].copy()
+    return np.concatenate(kept_slices, axis=-1)
 
 
 def remove_silence_edges(
@@ -274,28 +342,34 @@ def trim_long_audio(
     if duration <= trim_threshold:
         return audio
 
-    seg = numpy_to_audiosegment(audio, sampling_rate)
-    nonsilent = detect_nonsilent(
-        seg, min_silence_len=100, silence_thresh=-40, seek_step=10
-    )
-    if not nonsilent:
+    frame_ms = 10
+    step = max(1, int(sampling_rate * frame_ms / 1000))
+    db = _frame_rms_db(audio, sampling_rate, frame_ms=frame_ms)
+    nonsilent = db >= -40.0
+    if not np.any(nonsilent):
         return audio
 
-    max_ms = int(max_duration * 1000)
-    min_ms = int(min_duration * 1000)
+    # Find starts of non-silent runs preceded by >= 100 ms of silence
+    min_gap_frames = max(1, 100 // frame_ms)
+    max_frames = int(max_duration * 1000 / frame_ms)
+    min_frames = int(min_duration * 1000 / frame_ms)
 
     best_split = 0
-    for start, end in nonsilent:
-        if start > best_split and start <= max_ms:
-            best_split = start
-        if end > max_ms:
+    sil_run = 0
+    for idx, active in enumerate(nonsilent):
+        if active:
+            if sil_run >= min_gap_frames and idx <= max_frames and idx > best_split:
+                best_split = idx
+            sil_run = 0
+        else:
+            sil_run += 1
+        if idx > max_frames:
             break
 
-    if best_split < min_ms:
-        best_split = min(max_ms, len(seg))
+    if best_split < min_frames:
+        best_split = min(max_frames, len(nonsilent))
 
-    trimmed = seg[:best_split]
-    return audiosegment_to_numpy(trimmed)
+    return audio[:, : min(audio.shape[-1], best_split * step)].copy()
 
 
 def cross_fade_chunks(

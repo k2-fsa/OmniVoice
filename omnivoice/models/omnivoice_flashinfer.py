@@ -151,7 +151,7 @@ def _patch_attention_forward(llm, fuse_qkv=True):
     for layer in llm.layers:
         attn = layer.self_attn
         attn._fi_rope_theta = theta
-        if fuse_qkv:
+        if fuse_qkv and hasattr(attn, "q_proj"):
             attn._fi_w_qkv = torch.cat(
                 [attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], dim=0
             )
@@ -160,6 +160,8 @@ def _patch_attention_forward(llm, fuse_qkv=True):
                 attn.k_proj.weight.shape[0],
                 attn.v_proj.weight.shape[0],
             ]
+            # Free duplicated unfused projection weights (~265 MB saved)
+            del attn.q_proj, attn.k_proj, attn.v_proj
         attn.forward = MethodType(_fi_attention_module_forward, attn)
 
 
@@ -174,7 +176,12 @@ def _fi_mlp_forward(self, x):
 def _patch_mlp(llm):
     for layer in llm.layers:
         mlp = layer.mlp
-        mlp._fi_w_gate_up = torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], dim=0)
+        if hasattr(mlp, "gate_proj"):
+            mlp._fi_w_gate_up = torch.cat(
+                [mlp.gate_proj.weight, mlp.up_proj.weight], dim=0
+            )
+            # Free duplicated unfused projection weights (~352 MB saved)
+            del mlp.gate_proj, mlp.up_proj
         mlp.forward = MethodType(_fi_mlp_forward, mlp)
 
 
@@ -197,7 +204,7 @@ class PackedAttnRunner:
         )
         self._planned_key = None
 
-    def plan(self, doc_lens: List[int], dtype: torch.dtype):
+    def plan(self, doc_lens: list[int], dtype: torch.dtype):
         key = (tuple(doc_lens), dtype)
         if key == self._planned_key:
             return
@@ -221,7 +228,7 @@ class PackedAttnRunner:
 
 def _generate_iterative_packed(
     self, task: GenerationTask, gen_config: OmniVoiceGenerationConfig
-) -> List[torch.Tensor]:
+) -> list[torch.Tensor]:
     """Packed-sequence rewrite of OmniVoice._generate_iterative.
 
     Documents are packed as [cond_0, uncond_0, cond_1, uncond_1, ...] into a
@@ -378,7 +385,8 @@ def _generate_iterative_packed(
         graph_entry["audio_mask"].copy_(packed_audio_mask)
         graph_entry["position_ids"].copy_(position_ids)
     else:
-        self._fi_runner.plan(doc_lens, torch.float16)
+        model_dtype = next(self.llm.parameters()).dtype
+        self._fi_runner.plan(doc_lens, model_dtype)
         _CTX["wrapper"] = self._fi_runner.wrapper
         _CTX["pos_ids"] = position_ids[0].to(torch.int32)
         _CTX["doc_slots"] = None
